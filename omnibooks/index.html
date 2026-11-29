@@ -58,6 +58,47 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#18233A">
+<script>
+/* 起動診断：本体スクリプトの構文エラー・起動エラーを、行番号と該当コードつきで画面に表示する（本体が正常に起動していれば何もしない） */
+(function () {
+  var shown = false;
+  function started() { return !!(document.querySelector && document.querySelector('#tabs .tab')); }
+  function srcLines(line) {
+    try {
+      if (!line) return '';
+      var all = ('<!DOCTYPE html>\n' + document.documentElement.outerHTML).split('\n'), out = [];
+      for (var i = Math.max(1, line - 1); i <= Math.min(all.length, line + 1); i++) out.push((i === line ? '▶ ' : '   ') + i + ': ' + all[i - 1].slice(0, 160));
+      return out.join('\n');
+    } catch (e) { return ''; }
+  }
+  function show(msg, line, col) {
+    if (shown) return; shown = true;
+    var go = function () {
+      var d = document.createElement('div');
+      d.setAttribute('style', 'position:fixed;left:8px;right:8px;top:8px;z-index:2147483647;max-height:70vh;overflow:auto;background:#fff3f3;color:#a40000;border:2px solid #d63a52;border-radius:12px;padding:12px 14px;font:13px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;box-shadow:0 8px 24px rgba(0,0,0,.25)');
+      var src = srcLines(line);
+      d.textContent = '起動エラー（原因特定用）\n' + msg + (line ? '\n行 ' + line + (col ? '・列 ' + col : '') : '') + (src ? '\n\n' + src : '') + '\n\nこの表示をAIに伝えてください。';
+      d.addEventListener('click', function () { d.remove(); });
+      document.body.appendChild(d);
+    };
+    if (document.body) go(); else document.addEventListener('DOMContentLoaded', go);
+  }
+  window.addEventListener('error', function (ev) {
+    if (ev && ev.target && ev.target !== window) return;
+    if (started()) return;
+    var masked = !ev.error && /^Script error\.?$/.test(String(ev.message || ''));
+    show(masked ? 'Script error.（ブラウザが詳細を隠しました）' : String(ev.message || (ev.error && ev.error.message) || 'エラー') + (ev.error && ev.error.stack ? '\n' + String(ev.error.stack).slice(0, 400) : ''), ev.lineno, ev.colno);
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    if (started()) return;
+    var r = ev.reason;
+    show('起動中の非同期エラー：' + ((r && r.message) || String(r)) + (r && r.stack ? '\n' + String(r.stack).slice(0, 400) : ''));
+  });
+  window.addEventListener('load', function () {
+    setTimeout(function () { if (!started()) show('本体スクリプトが起動していません（構文エラーの可能性）。上に別のエラー表示が出ていない場合は、コード全文をAIに送ってください。'); }, 3500);
+  });
+})();
+</script>
 <title>OmniBooks</title>
 <style>
 /* ===== THEME TOKENS ===== */
@@ -751,6 +792,25 @@ function download(name, text, type) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 function fileSlug(s) { return String(s || 'book').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40); }
+/* 実行時エラーの記録（原因の特定用）。中身が隠された外部スクリプト由来のエラーは区別して出す */
+const ERR_LOG = [];
+let errToastAt = 0;
+function logAppError(kind, msg, detail) {
+  const rec = { at: Date.now(), kind, msg: String(msg || ''), detail: String(detail || '').slice(0, 600) };
+  ERR_LOG.push(rec); if (ERR_LOG.length > 20) ERR_LOG.shift();
+  try { console.error('[OmniBooks]', kind, rec.msg, rec.detail); } catch (e) { /* noop */ }
+  if (rec.at - errToastAt > 4000) { errToastAt = rec.at; try { toast(`エラー（${kind}）：${rec.msg}`.slice(0, 120)); } catch (e) { /* noop */ } }
+}
+window.addEventListener('error', ev => {
+  const msg = String(ev.message || '');
+  if (!ev.error && /^Script error\.?$/.test(msg)) { logAppError('外部スクリプト', '3D表示など外部から読み込んだスクリプトでエラーが起きました（詳細はブラウザにより非表示）'); return; }
+  logAppError('実行時', msg || (ev.error && ev.error.message) || '不明なエラー', (ev.error && ev.error.stack) || `${ev.filename || ''}:${ev.lineno || ''}:${ev.colno || ''}`);
+});
+window.addEventListener('unhandledrejection', ev => {
+  const r = ev.reason;
+  if (r && r.name === 'AbortError') return;
+  logAppError('非同期', (r && r.message) || String(r), r && r.stack);
+});
 
 /* ==========================================================================
    4. STORAGE（IndexedDB。使えない場合はメモリで継続）
@@ -1650,7 +1710,14 @@ const MOTION_RUNTIME = String.raw`(function(){
     if (e && e.stack) { var mm = /<anonymous>:(\d+):(\d+)/.exec(e.stack); if (mm) line = '（' + (mm[1] - 2) + '行目付近）'; }
     post({ type: 'error', where: where, message: where + '：' + msg + line });
   }
-  window.addEventListener('error', function(ev){ fail('runtime', ev.error || ev.message); });
+  window.addEventListener('error', function(ev){
+    if (!ev.error && /^Script error\.?$/.test(String(ev.message || ''))) {
+      if (!ctx) return;
+      fail('runtime', new Error('外部スクリプト（Three.js）で詳細不明のエラーが発生しました'));
+      return;
+    }
+    fail('runtime', ev.error || ev.message);
+  });
   function size(){
     if (!ctx) return;
     var w = window.innerWidth, h = window.innerHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1840,7 +1907,7 @@ const Motion = (() => {
   function srcdoc(kind) {
     return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
       + '<style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}canvas{display:block;width:100%;height:100%;touch-action:pan-y}body.full canvas{touch-action:none}#lb{position:absolute;inset:0;pointer-events:none;overflow:hidden}#lb.off{display:none}.lbl{position:absolute;left:0;top:0;font:600 12px/1.4 system-ui,sans-serif;padding:2px 7px;border-radius:6px;border:1px solid;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.18)}</style></head><body><canvas id="cv"></canvas><div id="lb"></div>'
-      + (kind === 'motion3d' ? '<script src="' + CONFIG.THREE_URL + '"><\/script>' : '')
+      + (kind === 'motion3d' ? '<script src="' + CONFIG.THREE_URL + '" crossorigin="anonymous"><\/script>' : '')
       + '<script>' + MOTION_RUNTIME + '<\/script></body></html>';
   }
   function post(e, m) { try { e.iframe && e.iframe.contentWindow && e.iframe.contentWindow.postMessage(Object.assign({ __bsHost: 1 }, m), '*'); } catch (x) { /* noop */ } }
@@ -2388,10 +2455,19 @@ function glossaryBox(book) {
   }));
   const terms = [...map.values()].sort((a, b) => a.term.localeCompare(b.term, 'ja'));
   if (!terms.length) return null;
-  return el('details', { class: 'gloss' }, el('summary', { text: `用語集（${terms.length}語）` }),
-    el('div', { class: 'list' }, terms.map(t => el('div', { class: 'li' }, el('div', { class: 'li-main' },
-      el('div', { class: 'li-t', text: t.term }), el('div', { class: 'li-s', text: t.def }),
-      el('div', { class: 'gl-cards' }, t.cards.map(c => el('button', { class: 'small-btn', type: 'button', text: c.title, onclick: () => { S.view = 'read'; setCard(c.idx); } }))))))));
+  const rows = terms.map(t => {
+    const cards = el('div', { class: 'gl-cards' },
+      t.cards.map(c => el('button', { class: 'small-btn', type: 'button', text: c.title, onclick: () => { S.view = 'read'; setCard(c.idx); } })));
+    const main = el('div', { class: 'li-main' },
+      el('div', { class: 'li-t', text: t.term }),
+      el('div', { class: 'li-s', text: t.def }),
+      cards);
+    return el('div', { class: 'li' }, main);
+  });
+  const list = el('div', { class: 'list' }, rows);
+  return el('details', { class: 'gloss' }, el('summary', { text: `用語集（${terms.length}語）` }), list);
+  /* 旧版の末尾（閉じ括弧の数の誤りで構文エラーの原因になっていた行の残り）を無効化：))))))));
+*/
 }
 function progressBox(book) {
   const P = S.progress || {}, read = new Set(P.read || []);
