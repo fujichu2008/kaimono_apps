@@ -20,13 +20,14 @@
  ・書き出し：JSON／閲覧専用の単一HTML（AI機能を隠したリーダー）
  ・セカンドオピニオン：相談タブで別のAIに補足／反論／注意／同意を依頼し、{"opinions":[…]} を
    本文の外（book.opinions）に注釈として保存。ブロック下・カード末尾・目次に表示し、採用／却下／削除できる
- ・作者明示：反映時に「この返答を書いたAI」を申告（book.credits）。目次の「この本について」と履歴ラベルに表示
+ ・作者明示：AIの返答JSONに含まれる "model"（AI自身の申告）を記録（book.credits）。無い場合は「不明なAI」。目次の「この本について」と履歴ラベルに表示
  ・学習者Q&A：カード末尾の「質問する」から質問プロンプトをコピーし、答えを progress.notes に保存。対象の下に表示
  ・間隔反復：確認問題の結果を progress.quiz / review に記録し、1・3・7・14・30日で復習日を設定（今日の復習／あとで復習）
  ・進み具合：既読（progress.read）・章ごとの既読率と正答率を目次と本棚に表示。章末にふりかえりと次の一歩
  ・全体バックアップ：本・進捗・Q&Aを1つのJSONに書き出し／復元（ライブラリ最下部）。起動時に永続保存を要求
  ・章の連続生成：目次の「本文の生成」から次の章のプロンプトをコピー→ワンタップ取り込みをくり返せる
  ・文字サイズ：読むビューと閲覧モードの「Aa」で小／標準／大／特大を切り替え（本文・見出し・見解・問題）
+ ・下部メニューは 本棚／読む／目次／つくる（AI指示と相談を統合。「つくる」内の切替で行き来する）
 【制約条件】
  ・AIのAPI連携はしない（クリップボード往復のみ）
  ・3DモーションはThree.js r128をCDNから読むため、初回はネット接続が必要
@@ -89,7 +90,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .hdr-btn svg{width:21px;height:21px}
 .hdr-btn[aria-pressed="true"]{background:rgba(255,255,255,.14);color:var(--marker)}
 #main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;position:relative}
-#tabs{flex:none;display:grid;grid-template-columns:repeat(5,1fr);height:calc(var(--tabh) + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);background:var(--chrome)}
+#tabs{flex:none;display:grid;grid-template-columns:repeat(4,1fr);height:calc(var(--tabh) + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);background:var(--chrome)}
 #tabs.ro{grid-template-columns:repeat(2,1fr)}
 .tab{border:0;background:transparent;color:var(--chrome-muted);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:11px;line-height:1}
 .tab svg{width:22px;height:22px}
@@ -345,6 +346,8 @@ body.no-scroll{overflow:hidden}
 .prog-ch{font-size:12.5px;color:var(--muted);margin-top:4px;line-height:1.6}
 .recap{margin-top:24px;border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:14px;line-height:1.7;background:var(--paper)}
 .bk-cap-p{font-size:10.5px;color:var(--accent);font-weight:600;margin-top:1px;line-height:1.4}
+/* 「つくる」タブ共通の切替。直後の見出しに区切り線を付けない */
+.make-sw + .panel-h{margin-top:14px;padding-top:0;border-top:0}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -972,13 +975,20 @@ const Parser = {
     }
   },
   classify(obj) {
-    if (obj && obj.book && Array.isArray(obj.book.chapters)) return { kind: 'book', book: obj.book };
-    if (obj && Array.isArray(obj.chapters)) return { kind: 'book', book: obj };
-    if (obj && Array.isArray(obj.patches)) return { kind: 'patches', patches: obj.patches };
-    if (Array.isArray(obj)) return { kind: 'patches', patches: obj };
-    if (obj && Array.isArray(obj.opinions)) return { kind: 'opinions', opinions: obj.opinions };
-    if (obj && obj.op) return { kind: 'patches', patches: [obj] };
+    const model = Parser.modelOf(obj);
+    if (obj && obj.book && Array.isArray(obj.book.chapters)) return { kind: 'book', book: obj.book, model };
+    if (obj && Array.isArray(obj.chapters)) return { kind: 'book', book: obj, model };
+    if (obj && Array.isArray(obj.patches)) return { kind: 'patches', patches: obj.patches, model };
+    if (Array.isArray(obj)) return { kind: 'patches', patches: obj, model };
+    if (obj && Array.isArray(obj.opinions)) return { kind: 'opinions', opinions: obj.opinions, model };
+    if (obj && obj.op) return { kind: 'patches', patches: [obj], model };
     throw new Error('本のJSON（chapters）でもパッチ（patches）でもありません');
+  },
+  /* 返答に含まれるAIのモデル名（AI自身の申告）。無ければ空文字 */
+  modelOf(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+    const m = obj.model || (obj.book && typeof obj.book === 'object' ? obj.book.model : '');
+    return typeof m === 'string' && m.trim() ? m.trim().slice(0, 60) : '';
   }
 };
 
@@ -1049,7 +1059,8 @@ const PROMPTS = (() => {
     '・1パッチ1目的。コードの小さな修正は findReplace を使い、find は前後の行を含めて一意にする。大きな作り直しは replaceBlock。'
   ].join('\n');
   const FENCE = '```json';
-  const OUT_PATCH = `【出力】説明文は書かず、{"patches":[…]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。`;
+  const MODEL_NOTE = '"model" には、この返答を書いているあなた自身（AI）の製品名とモデル名を、分かる範囲でバージョンまで入れてください。';
+  const OUT_PATCH = `【出力】説明文は書かず、{"model":"…","patches":[…]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`;
   /* 本のJSONを同梱するときは見解と作者情報を除く（プロンプトの肥大化対策） */
   const bare = n => { if (!n || typeof n !== 'object') return n; const o = Object.assign({}, n); delete o.credits; delete o.opinions; return o; };
   function nodeIds(node) {
@@ -1103,7 +1114,7 @@ const PROMPTS = (() => {
         `6. spec には depth:"${DEPTH[o.depth] ? o.depth : '本格'}" を入れる。`,
         '7. cover に、本棚に並ぶ表紙のSVGを作る（"cover":{"svg":"…"}）。表紙の仕様：\n' + COVER_SPEC,
         '', SCHEMA, '',
-        `【出力】説明文は書かず、{"book":{"title","spec","cover","chapters"}} のJSONだけを ${FENCE} のコードブロック1つで出力してください。`
+        `【出力】説明文は書かず、{"model":"…","book":{"title","spec","cover","chapters"}} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`
       ].join('\n');
     },
     chapter(book, chId, extra) {
@@ -1121,7 +1132,7 @@ const PROMPTS = (() => {
         '・静止図で足りる図解は figure、変化・立体・操作が理解に効く箇所だけ motion を使う。本文で図版のステップに言及するときは [[ラベル|@ブロックID:ステップ番号]] の@リンクにする（リンク先の図版には id を明示する）。3Dモーションは各ステップに camera を設定して見る場所へ誘導する。章の中に1つ以上、ask付きの予測ステップを置く。',
         extra ? `【追加の要望】\n${extra}` : '',
         '', SCHEMA, '',
-        `【出力】説明文は書かず、{"patches":[{"op":"replaceChapter","target":"${L.node.id}","data":{"title":…,"cards":[…]}}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。`
+        `【出力】説明文は書かず、{"model":"…","patches":[{"op":"replaceChapter","target":"${L.node.id}","data":{"title":…,"cards":[…]}}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`
       ].join('\n');
     },
     fix(book, targetId, instruction, stats) {
@@ -1156,7 +1167,7 @@ const PROMPTS = (() => {
         '次の参考書の表紙を作ってください。本棚に並んだとき、テーマが一目で伝わり、手に取りたくなる表紙にします。',
         specText(book), '', '【全体の構成】', outline(book, false), '',
         '【表紙の仕様】', COVER_SPEC, '',
-        `【出力】説明文は書かず、{"patches":[{"op":"setCover","data":{"svg":"<svg …>"}}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。`
+        `【出力】説明文は書かず、{"model":"…","patches":[{"op":"setCover","data":{"svg":"<svg …>"}}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`
       ].join('\n');
     },
     retry(book, failed, errs) {
@@ -1226,7 +1237,7 @@ const PROMPTS = (() => {
         '・title は20字程度の見出し。text は2〜5文。[[用語|定義]] と **強調** を使ってよい。',
         '・最大10件。重要なものから並べる。',
         '',
-        `【出力】説明文は書かず、{"opinions":[{"target","kind","title","text","confidence"}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。`
+        `【出力】説明文は書かず、{"model":"…","opinions":[{"target","kind","title","text","confidence"}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`
       ].join('\n');
     },
     ask(book, targetId, kind, question) {
@@ -1261,14 +1272,14 @@ const S = {
   consult: { scope: 'card', target: '', types: ['clarity', 'visual'], text: '', prompt: '', answer: '', mode: 'advice', soTypes: ['fact', 'alt'], soPaste: '', soPending: null },
   showOpinions: true, opOpen: {}, progressMap: {},
   ask: { card: '', target: '', kind: 'easier', q: '', answer: '' },
-  quizOrder: {}, quizPicked: {}, fontScale: 1, forkProgress: null,
+  quizOrder: {}, quizPicked: {}, fontScale: 1, forkProgress: null, lastMake: 'ai',
   model: { preset: 'Claude', custom: '' }
 };
 
 /* ==========================================================================
    11. CONTROLLERS（状態更新と保存の窓口）
    ========================================================================== */
-function setView(v) { S.view = v; render(); }
+function setView(v) { if (v === 'ai' || v === 'consult') S.lastMake = v; S.view = v; render(); }
 async function refreshBooks() {
   S.books = (await Storage.getBooks()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   const map = {}, all = [...S.books, ...SAMPLE_BOOKS];
@@ -1364,6 +1375,8 @@ function startConsult(scope, targetId) { Object.assign(S.consult, { scope, targe
 /* 作者・協力AIの申告（人の申告を正とする） */
 function modelName() { const m = S.model, c = String(m.custom || '').trim(); if (m.preset === 'その他') return c || 'その他'; return c ? `${m.preset} ${c}` : m.preset; }
 function saveModel() { Storage.setMeta('lastModel', { preset: S.model.preset, custom: S.model.custom }); }
+/* AIの返答に含まれるモデル名（無ければ「不明なAI」） */
+function replyModel(m) { return typeof m === 'string' && m.trim() ? m.trim().slice(0, 60) : '不明なAI'; }
 function addContributor(book, model, role) {
   if (!book.credits || typeof book.credits !== 'object') book.credits = { author: null, contributors: [] };
   const list = Array.isArray(book.credits.contributors) ? book.credits.contributors : (book.credits.contributors = []);
@@ -2310,6 +2323,12 @@ function seg(options, current, onPick) {
   return el('div', { class: 'seg', role: 'group' }, options.map(([v, label]) => el('button', { type: 'button', 'aria-pressed': String(v === current), text: label, onclick: () => onPick(v) })));
 }
 function field(label, input) { return el('label', { class: 'field' }, el('span', { text: label }), input); }
+/* 「つくる」タブ共通の切替（AI指示／相談） */
+function makeSwitch() {
+  return el('div', { class: 'make-sw' },
+    seg([['ai', 'AIで作る・直す'], ['consult', '相談・セカンドオピニオン']], S.view, v => setView(v)),
+    el('p', { class: 'note', text: '本をつくる・直すための画面です。読みながらの質問は『読む』の各カードからできます。' }));
+}
 function bindInput(obj, key, attrs = {}) {
   const tag = attrs.tag || 'input'; delete attrs.tag;
   const n = el(tag, Object.assign({ value: obj[key] ?? '' }, attrs));
@@ -2335,9 +2354,9 @@ function targetOptions(book, includeChapters) {
 /* ---- 読む ---- */
 function viewRead() {
   const book = S.book;
-  if (!book) return emptyState('本が開かれていません', 'ライブラリから本を選ぶか、AI指示で新しい本をつくります。', [['ライブラリを開く', () => setView('library'), true]]);
+  if (!book) return emptyState('本が開かれていません', '本棚から本を選ぶか、「つくる」で新しい本をつくります。', [['本棚を開く', () => setView('library'), true]]);
   const list = Model.cardList(book);
-  if (!list.length) return emptyState('まだカードがありません', 'AI指示の「章を生成」か「全体への指示」でカードを追加します。', S.readonly ? [] : [['AI指示を開く', () => setView('ai'), true]]);
+  if (!list.length) return emptyState('まだカードがありません', '「つくる」の「章を生成」か「全体への指示」でカードを追加します。', S.readonly ? [] : [['「つくる」を開く', () => setView('ai'), true]]);
   S.cardIdx = clamp(S.cardIdx, 0, list.length - 1);
   const cur = list[S.cardIdx];
   if (markRead(cur.card.id)) saveProgress();
@@ -2375,7 +2394,7 @@ function viewRead() {
 /* ---- 目次 ---- */
 function viewToc() {
   const book = S.book;
-  if (!book) return emptyState('本が開かれていません', 'ライブラリから本を選びます。', [['ライブラリを開く', () => setView('library'), true]]);
+  if (!book) return emptyState('本が開かれていません', '本棚から本を選びます。', [['本棚を開く', () => setView('library'), true]]);
   const p = el('div', { class: 'panel' });
   p.append(el('h2', { class: 'panel-h', text: book.title }));
   if (book.spec.goal) p.append(el('p', { class: 'note', text: `ゴール：${book.spec.goal}` }));
@@ -2455,16 +2474,16 @@ function verifyPaste() {
     if (parsed.kind === 'opinions') throw new Error('セカンドオピニオンの返答です。相談タブの「セカンドオピニオン」で反映してください');
     if (parsed.kind === 'book') {
       const nb = Model.normalize(clone(parsed.book));
-      nb.id = uid('book');
+      nb.id = uid('book'); delete nb.model;
       if (!nb.spec.depth) nb.spec.depth = S.ai.depth || '本格';
       const warnings = Validate.blocks(nb, Model.changedBlockIds(null, nb));
       if (nb.cover && !(typeof nb.cover.svg === 'string' && /^\s*<svg[\s>]/i.test(nb.cover.svg))) { delete nb.cover; warnings.push({ id: '表紙', level: 'warn', msg: 'cover の svg が不正なため、自動の表紙を使います' }); }
-      a.pending = { kind: 'book', book: nb, ok: [], failed: [], warnings };
+      a.pending = { kind: 'book', book: nb, ok: [], failed: [], warnings, model: parsed.model };
     } else {
       if (!S.book) throw new Error('パッチを反映する本が開かれていません');
       const res = Model.applyPatches(S.book, parsed.patches);
       const warnings = Validate.blocks(res.book, Model.changedBlockIds(S.book, res.book));
-      a.pending = { kind: 'patches', book: res.book, ok: res.ok, failed: res.failed, warnings };
+      a.pending = { kind: 'patches', book: res.book, ok: res.ok, failed: res.failed, warnings, model: parsed.model };
     }
   } catch (e) { a.pending = { error: e.message }; }
 }
@@ -2473,21 +2492,20 @@ async function applyPending(mode) {
   const errs = pd.warnings.filter(w => w.level === 'error');
   let target = null;
   if (pd.kind === 'book') {
-    const nb = clone(pd.book), model = modelName(), at = Date.now();
+    const nb = clone(pd.book), model = replyModel(pd.model), at = Date.now();
     if (mode === 'replace') {
       nb.id = S.book.id; nb.createdAt = S.book.createdAt; if (!nb.cover && S.book.cover) nb.cover = S.book.cover;
       nb.opinions = clone(S.book.opinions || []); nb.credits = clone(S.book.credits || { author: null, contributors: [] });
     } else { nb.opinions = []; nb.credits = { author: null, contributors: [] }; }
     nb.credits.author = { model, at };
-    saveModel();
     await commitBook(Model.normalize(nb), `[${model}] ` + (mode === 'replace' ? 'AIの本で置き換え' : 'AIで新しい本を作成'));
     S.progress = await Storage.getProgress(nb.id); S.cardIdx = 0;
   } else {
     if (!pd.ok.length) return;
     const before = S.book;
     target = Model.changedBlockIds(before, pd.book)[0] || null;
-    const nb = forkIfSample(clone(pd.book)), model = modelName();
-    addContributor(nb, model, '修正'); saveModel();
+    const nb = forkIfSample(clone(pd.book)), model = replyModel(pd.model);
+    addContributor(nb, model, '修正');
     await commitBook(nb, `[${model}] AI反映：${pd.ok.map(p => p.op + ' ' + (p.target || p.after || p.into || '')).join(', ').slice(0, 60)}`);
   }
   let msg = '反映しました';
@@ -2565,6 +2583,7 @@ function pendingView() {
 function viewAI() {
   const a = S.ai, book = S.book;
   const p = el('div', { class: 'panel' });
+  p.append(makeSwitch());
   p.append(el('h2', { class: 'panel-h', text: '指示をつくる' }));
   p.append(seg([['outline', '新しい本'], ['chapter', '章を生成'], ['fix', '部分修正'], ['free', '全体への指示']], a.mode, v => { a.mode = v; a.prompt = ''; render(); }));
   const form = el('div'); p.append(form);
@@ -2603,10 +2622,9 @@ function viewAI() {
   } }), steps, det);
 
   p.append(el('h2', { class: 'panel-h', text: 'AIの返答を反映' }));
-  p.append(modelField());
   /* 取り込み対象：AIの返答全文、または（```json の部分だけでも可）。貼り付け欄は廃止し、クリップボードからのワンタップ取り込みに統一 */
   const result = el('div'); result.append(pendingView());
-  p.append(el('p', { class: 'note', text: 'AIの返答（全文でもJSONの部分だけでも可）をコピーしてから押すと、検証して取り込みまで行います。' }),
+  p.append(el('p', { class: 'note', text: 'AIの返答（全文でもJSONの部分だけでも可）をコピーしてから押すと、検証して取り込みまで行います。AIのモデル名は返答に含まれるものを記録します。' }),
     el('button', { class: 'btn primary block', type: 'button', text: 'クリップボードから取り込む', onclick: () => importFromClipboard() }), result);
   return p;
 }
@@ -2640,13 +2658,13 @@ function verifySecondOpinion() {
       if (err) bad.push({ i, target: o && typeof o === 'object' ? o.target : '', error: err });
       else ok.push({ target: String(o.target), kind: o.kind, title: String(o.title ?? ''), text: String(o.text), confidence: OPINION_CONF.includes(o.confidence) ? o.confidence : 'mid' });
     });
-    c.soPending = { ok, bad };
+    c.soPending = { ok, bad, model: parsed.model };
   } catch (e) { c.soPending = { error: e.message }; }
 }
 async function applySecondOpinion() {
   const c = S.consult, pd = c.soPending;
   if (!pd || pd.error || !pd.ok.length || !S.book) return;
-  const nb = forkIfSample(clone(S.book)), model = modelName(), at = Date.now();
+  const nb = forkIfSample(clone(S.book)), model = replyModel(pd.model), at = Date.now();
   if (!Array.isArray(nb.opinions)) nb.opinions = [];
   pd.ok.forEach(o => nb.opinions.push(Object.assign({}, o, { id: '', model, at, status: 'open' })));
   addContributor(nb, model, 'セカンドオピニオン'); saveModel();
@@ -2661,7 +2679,7 @@ function soPendingView() {
   const c = S.consult, pd = c.soPending, box = el('div');
   if (!pd) return box;
   if (pd.error) { box.append(el('div', { class: 'res err', text: pd.error })); return box; }
-  const au = S.book && S.book.credits && S.book.credits.author, model = modelName();
+  const au = S.book && S.book.credits && S.book.credits.author, model = replyModel(pd.model);
   const same = !!(au && au.model && au.model.trim().toLowerCase() === model.trim().toLowerCase());
   box.append(el('div', { class: 'res' }, el('div', { class: 'res-h', text: `見解 ${pd.ok.length + pd.bad.length}件（反映できる ${pd.ok.length}・除外 ${pd.bad.length}）` }),
     el('ul', null,
@@ -2687,7 +2705,7 @@ function secondOpinionForm(p, book, scopeId) {
   p.append(el('h2', { class: 'panel-h', text: 'セカンドオピニオンを反映' }));
   const result = el('div');
   const refresh = () => { result.innerHTML = ''; result.append(soPendingView()); };
-  p.append(modelField(refresh));
+
   const importSO = async text => {
     if (text == null) text = await readClipboard();
     if (text == null) { pasteFallback(t => importSO(t)); return; }
@@ -2697,7 +2715,7 @@ function secondOpinionForm(p, book, scopeId) {
     const pd = c.soPending;
     if (!pd || pd.error || !pd.ok.length) { refresh(); toast(pd && pd.error ? pd.error : '反映できる見解がありませんでした'); return; }
     const au = S.book && S.book.credits && S.book.credits.author;
-    const same = !!(au && au.model && au.model.trim().toLowerCase() === modelName().trim().toLowerCase());
+    const same = !!(au && au.model && au.model.trim().toLowerCase() === replyModel(pd.model).trim().toLowerCase());
     if (same && !confirm('作者と同じモデルです。独立した視点にならない可能性があります。反映しますか？')) { refresh(); return; }
     await applySecondOpinion();
   };
@@ -2709,9 +2727,10 @@ function secondOpinionForm(p, book, scopeId) {
 /* ---- 相談 ---- */
 function viewConsult() {
   const c = S.consult, book = S.book;
-  if (!book) return emptyState('本が開かれていません', '相談する本をライブラリから開きます。', [['ライブラリを開く', () => setView('library'), true]]);
+  if (!book) return el('div', { class: 'panel' }, makeSwitch(), emptyState('本が開かれていません', '相談する本を本棚から開きます。', [['本棚を開く', () => setView('library'), true]]));
   const cur = Model.cardList(book)[S.cardIdx];
   const p = el('div', { class: 'panel' });
+  p.append(makeSwitch());
   p.append(el('h2', { class: 'panel-h', text: '相談する' }));
   p.append(seg([['advice', '助言をもらう'], ['second', 'セカンドオピニオン']], c.mode, v => { c.mode = v; c.prompt = ''; render(); }));
   p.append(el('div', { style: { height: '10px' } }));
@@ -2991,11 +3010,12 @@ function applyImmersive() {
     el('button', { class: 'imm-btn', type: 'button', 'aria-label': '閲覧をやめる', html: IMM_CLOSE,
       onclick: () => { S.immersive = false; render(); } }));
 }
-const TABS = [['read', '読む', 'read'], ['toc', '目次', 'toc'], ['ai', 'AI指示', 'ai'], ['consult', '相談', 'chat'], ['library', 'ライブラリ', 'lib']];
+/* 'make' はビュー名ではなくタブの識別子（ai / consult の両方で選択状態になる） */
+const TABS = [['library', '本棚', 'lib'], ['read', '読む', 'read'], ['toc', '目次', 'toc'], ['make', 'つくる', 'ai']];
 const VIEWS = { read: viewRead, toc: viewToc, ai: viewAI, consult: viewConsult, library: viewLibrary };
 function renderHeader() {
   const h = $('#hdr'); h.innerHTML = '';
-  const title = S.view === 'library' ? 'ライブラリ' : S.view === 'ai' ? 'AI指示' : S.view === 'consult' ? '相談' : (S.book ? S.book.title : 'OmniBooks');
+  const title = S.view === 'library' ? '本棚' : (S.view === 'ai' || S.view === 'consult') ? 'つくる' : (S.book ? S.book.title : 'OmniBooks');
   h.append(el('div', { class: 'hdr-mark', 'aria-hidden': 'true', text: '書' }), el('div', { class: 'hdr-title', text: title }));
   if (S.view === 'read' && S.book) h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '閲覧モード（画面いっぱいに読む）', html: ICON.full, onclick: () => { S.immersive = true; S.immTabs = false; render(); } }));
   if (S.view === 'read' && S.book && (S.book.opinions || []).length) h.append(opinionToggle('hdr-btn'));
@@ -3006,8 +3026,11 @@ function renderHeader() {
 }
 function renderTabs() {
   const t = $('#tabs'); t.innerHTML = ''; t.classList.toggle('ro', S.readonly);
-  TABS.filter(([v]) => !S.readonly || v === 'read' || v === 'toc').forEach(([v, label, ic]) => t.append(
-    el('button', { class: 'tab', type: 'button', 'aria-current': S.view === v ? 'page' : null, onclick: () => setView(v) }, el('span', { html: ICON[ic], style: { display: 'contents' } }), label)));
+  TABS.filter(([v]) => !S.readonly || v === 'read' || v === 'toc').forEach(([v, label, ic]) => {
+    const isCur = v === 'make' ? (S.view === 'ai' || S.view === 'consult') : S.view === v;
+    t.append(el('button', { class: 'tab', type: 'button', 'aria-current': isCur ? 'page' : null, onclick: () => setView(v === 'make' ? (S.lastMake || 'ai') : v) },
+      el('span', { html: ICON[ic], style: { display: 'contents' } }), label));
+  });
 }
 function render() {
   Motion.clear(); closeTerm(); closeSheet();
