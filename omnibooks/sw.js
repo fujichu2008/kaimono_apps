@@ -1,4 +1,4 @@
-const CACHE_NAME = "appstudio-pwa-omnibooks-0df5b1bcfed01c231390";
+const CACHE_NAME = "appstudio-pwa-omnibooks-82d063261ea00856708c";
 const CACHE_PREFIX = "appstudio-pwa-omnibooks-";
 const PRECACHE_URLS = [
     "./",
