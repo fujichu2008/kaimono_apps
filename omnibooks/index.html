@@ -262,6 +262,16 @@ details.preview textarea{margin-top:8px}
 #termPop b{display:block;color:var(--marker);font-size:13px;margin-bottom:2px}
 body.no-scroll{overflow:hidden}
 
+/* ===== 閲覧モード（画面いっぱいに読む） ===== */
+#app.imm #hdr,#app.imm #tabs{display:none}
+#app.imm.imm-tabs #tabs{display:grid}
+#app.imm #main{padding-top:calc(env(safe-area-inset-top) + 44px)}
+#app.imm:not(.imm-tabs) #main{padding-bottom:env(safe-area-inset-bottom)}
+#immCtl{position:fixed;top:calc(env(safe-area-inset-top) + 6px);right:8px;z-index:50;display:flex;gap:8px}
+.imm-btn{width:38px;height:38px;border-radius:50%;border:1px solid var(--line);background:color-mix(in srgb,var(--surface) 88%,transparent);color:var(--ink);display:grid;place-items:center;padding:0;box-shadow:0 2px 8px rgba(0,0,0,.2)}
+.imm-btn svg{width:19px;height:19px}
+.imm-btn[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+
 /* ===== BOOKSHELF（ライブラリ） ===== */
 :root{--wood1:#B07A4C;--wood2:#7E5233;--wood3:#5A3A22;--shelf-back:#E3DAC8;--shelf-back2:#D3C8B0}
 @media (prefers-color-scheme:dark){:root{--wood1:#6B4A31;--wood2:#4A3221;--wood3:#2E1F14;--shelf-back:#1D2538;--shelf-back2:#141B2B}}
@@ -294,6 +304,7 @@ body.no-scroll{overflow:hidden}
 <div id="sheet" hidden></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="termPop" hidden></div>
+<div id="immCtl" hidden></div>
 <script id="app-main">
 'use strict';
 /* ==========================================================================
@@ -696,7 +707,13 @@ const Model = (() => {
       ch.cards.forEach(cd => {
         take(cd, ch.id + '.k'); cd.title = String(cd.title || '無題のカード');
         cd.blocks = (Array.isArray(cd.blocks) ? cd.blocks : []).filter(b => b && typeof b === 'object');
-        cd.blocks.forEach(b => { take(b, cd.id + '.b'); b.type = String(b.type || 'text'); });
+        cd.blocks.forEach(b => {
+          take(b, cd.id + '.b'); b.type = String(b.type || 'text');
+          if (b.type === 'quiz') {
+            if (typeof b.answer === 'string' && /^\s*\d+\s*$/.test(b.answer)) b.answer = Number(b.answer);
+            if (Array.isArray(b.choices)) b.choices = b.choices.map(c => String(c ?? ''));
+          }
+        });
       });
     });
     return book;
@@ -812,6 +829,11 @@ const Validate = (() => {
     if (b.type === 'quiz') {
       if (!Array.isArray(b.choices) || b.choices.length < 2) out.push({ level: 'error', msg: 'choices は2つ以上必要です' });
       else if (!Number.isInteger(b.answer) || b.answer < 0 || b.answer >= b.choices.length) out.push({ level: 'error', msg: 'answer が choices の範囲外です' });
+      if (Array.isArray(b.choices)) {
+        if (b.choices.length > 6) out.push({ level: 'warn', msg: 'choices が6個を超えています（3〜4個が目安）' });
+        if (new Set(b.choices.map(c => String(c).trim())).size < b.choices.length) out.push({ level: 'warn', msg: 'choices に重複があります' });
+      }
+      if (!String(b.explain ?? '').trim()) out.push({ level: 'warn', msg: 'explain（解説）が空です' });
     }
     if (b.type === 'table' && (!Array.isArray(b.headers) || !Array.isArray(b.rows) || b.rows.some(r => !Array.isArray(r)))) out.push({ level: 'error', msg: 'headers / rows の形が不正です' });
     if (b.type === 'chart') {
@@ -837,6 +859,8 @@ const Validate = (() => {
   function blocks(book, ids) {
     const res = [];
     ids.forEach(id => { const L = Model.locate(book, id); if (L && L.kind === 'block') block(L.node).forEach(w => res.push(Object.assign({ id }, w))); });
+    const qs = ids.map(id => Model.locate(book, id)).filter(L => L && L.kind === 'block' && L.node.type === 'quiz' && Number.isInteger(L.node.answer));
+    if (qs.length >= 3 && qs.every(L => L.node.answer === qs[0].node.answer)) res.push({ id: qs[0].node.id, level: 'warn', msg: '正解位置が偏っています（確認問題の正解がすべて同じ位置）' });
     return res;
   }
   return { block, blocks };
@@ -908,6 +932,7 @@ const PROMPTS = (() => {
     'figure {title, svg:"<svg viewBox=…>…</svg>", aspect:"4:3"|"1:1"|"16:9", caption}：静止図（構造図・模式図・フロー・比較図）。svg は <svg で始まる完全なSVG（viewBox必須、xmlns省略可）。色に {{fg}} {{bg}} {{surface}} {{muted}} {{accent}} {{accent2}} {{accent3}} {{marker}} を使うと描画時にテーマ色（ライト／ダーク）へ置き換わる。script・イベント属性・外部画像は使わない。文字は font-size 12〜16 程度でスマホでも読めるようにする。',
     'reveal {label, text}：タップでめくる隠し解答。',
     'quiz {question, choices:[…], answer:正解の添字(0始まり), explain}：間違えると復習リストに入る。',
+    '  確認問題・復習問題は必ず quiz（選択式）で作る。reveal は答えの確認用に使い、問題の代用にしない。choices は3〜4個、answer は0始まりの整数。正解の位置は問題ごとに分散させる。explain は必須（なぜ正解か、なぜ他が違うか）。誤答は「よくある誤解・計算ミス」から作り、明らかに無関係な選択肢や「すべて正しい」は使わない。選択肢の先頭に A. や 1. を付けない。',
     'motion2d / motion3d {title, aspect:"4:3"|"1:1"|"16:9", steps:[{label,text,camera,duration,ask}], params:[…], code}',
     '  steps[].camera（motion3dのみ・任意）={theta,phi,radius,target:[x,y,z]}：そのステップに入るとアプリが0.9秒でカメラを補間移動する。見るべき場所へ視点を誘導するため、3Dは各ステップに設定する。',
     '  steps[].duration（任意・秒）：ツアー再生でそのステップを見せる時間。1つでもあると「ツアー」ボタンが出る。',
@@ -969,7 +994,7 @@ const PROMPTS = (() => {
         `【条件】\nテーマ：${o.theme}\n対象：${o.level}\nゴール：${o.goal || '（おまかせ）'}\n文体：${o.tone}\n文章量：${DEPTH[o.depth] ? o.depth : '本格'}（${DEPTH[o.depth] || DEPTH['本格']}）\n章の数：${o.chapters}`,
         '【作業】',
         `1. 全体を${o.chapters}章に分け、各章に3〜6枚のカード（節）を置く。1カード＝参考書の1節。`,
-        '2. 各カードに title と summary（この節で何を理解させるか、本文で扱う内容、どの図版を使うか）を書く。',
+        '2. 各カードに title と summary（この節で何を理解させるか、本文で扱う内容、どの図版を使うか、確認問題で何を問うか）を書く。各章の最後に確認問題（quiz・選択式）を3〜5問置く計画にする。',
         o.withFirst ? '3. 第1章だけはカードの blocks まで完成させる。ほかの章の blocks は空配列にする。' : '3. blocks はすべて空配列にする（本文は章ごとに後で作る）。',
         '4. 動き・変化・立体・パラメータ操作など、紙では表現できない理解が効く箇所にグラフや2D/3Dモーションを積極的に割り当てる。各章の最後に確認問題を置く。',
         '5. 図版は飾りではなく本文と一体のもの。本文で理由・背景・具体例を十分に説明し、図版はその理解を深めるために使う。',
@@ -990,6 +1015,7 @@ const PROMPTS = (() => {
         '・各カードの summary に沿って blocks を作る。カードの id と title は変えない（summary は必要なら調整してよい）。',
         '・各カードは、読み物として成立する本文（導入・説明・具体例・つまずきやすい点・まとめ）と、それを支える図版（表・グラフ・2D/3Dモーション）を組み合わせる。分量は【本の設定】の文章量に従う。',
         '・図版の直前で「何を見るか」を予告し、直後の本文で「何がわかったか」を読み解く。小見出し（heading）と例題（example）を適宜使い、章の最後に確認問題を入れる。',
+        '・章の最後に quiz（選択式）を3〜5問置く。直前の本文・例題で説明した内容を問い、本文に書いていない知識は問わない。正解位置が偏らないようにする。',
         '・モーションは steps の text に見えるべきものを先に書き、コードをそれに正確に一致させる。',
         '・静止図で足りる図解は figure、変化・立体・操作が理解に効く箇所だけ motion を使う。本文で図版のステップに言及するときは [[ラベル|@ブロックID:ステップ番号]] の@リンクにする（リンク先の図版には id を明示する）。3Dモーションは各ステップに camera を設定して見る場所へ誘導する。章の中に1つ以上、ask付きの予測ステップを置く。',
         extra ? `【追加の要望】\n${extra}` : '',
@@ -1077,7 +1103,7 @@ const PROMPTS = (() => {
    ========================================================================== */
 const S = {
   view: 'library', book: null, isSample: false, cardIdx: 0, editMode: false,
-  progress: null, books: [], motionStats: {}, motionState: {}, hint3dShown: false, readonly: !!EMBED_BOOK,
+  progress: null, books: [], motionStats: {}, motionState: {}, hint3dShown: false, immersive: false, immTabs: false, readonly: !!EMBED_BOOK,
   ai: { mode: 'outline', theme: '', level: '高校生', goal: '', tone: 'やさしい', depth: '本格', chapters: 4, withFirst: true, chapter: '', extra: '', target: '', instruction: '', free: '', prompt: '', paste: '', pending: null },
   consult: { scope: 'card', target: '', types: ['clarity', 'visual'], text: '', prompt: '', answer: '' }
 };
@@ -1088,7 +1114,7 @@ const S = {
 function setView(v) { S.view = v; render(); }
 async function refreshBooks() { S.books = (await Storage.getBooks()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)); }
 async function openBook(book, isSample, cardIdx) {
-  S.book = Model.normalize(clone(book)); S.isSample = !!isSample; S.motionStats = {}; S.motionState = {}; S.ai.pending = null;
+  S.book = Model.normalize(clone(book)); S.isSample = !!isSample; S.motionStats = {}; S.motionState = {}; S.ai.pending = null; S.immersive = true; S.immTabs = false;
   S.progress = await Storage.getProgress(S.book.id);
   S.cardIdx = cardIdx ?? S.progress.lastCard ?? 0;
   if (!S.readonly) Storage.setMeta('lastBook', { id: S.book.id, sample: S.isSample });
@@ -1586,17 +1612,20 @@ const RENDERERS = {
       onclick: () => { const open = body.hidden; body.hidden = !open; btn.setAttribute('aria-expanded', String(open)); } });
     return el('div', null, btn, body);
   },
-  quiz: (b) => {
+  quiz: (b, opts) => {
     const wrongBefore = S.progress && S.progress.wrong.includes(b.id);
     const ex = el('div', { class: 'quiz-ex', hidden: true });
     const box = el('div', { class: 'quiz' }, el('div', { class: 'quiz-q' }, b.question, wrongBefore ? el('span', { class: 'quiz-tag', text: '復習' }) : null));
-    const btns = (b.choices || []).map((c, i) => el('button', { class: 'quiz-c', type: 'button', html: inline(c), onclick: () => {
+    const order = (b.choices || []).map((c, i) => i);
+    for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+    const btns = order.map(orig => el('button', { class: 'quiz-c', type: 'button', html: inline(b.choices[orig]), onclick: () => {
       if (box.dataset.done) return; box.dataset.done = '1';
-      const right = i === b.answer;
-      btns.forEach((x, j) => { if (j === b.answer) x.classList.add('right'); else if (j === i) x.classList.add('wrong'); x.setAttribute('aria-disabled', 'true'); });
+      const right = orig === b.answer;
+      btns.forEach((x, k) => { const o = order[k]; if (o === b.answer) x.classList.add('right'); else if (o === orig) x.classList.add('wrong'); x.setAttribute('aria-disabled', 'true'); });
       ex.innerHTML = `<b class="${right ? '' : 'ng'}">${right ? '正解' : '不正解'}</b>　` + inline(b.explain || '');
       ex.hidden = false;
       if (S.progress) recordQuiz(b.id, right);
+      if (opts && typeof opts.onAnswered === 'function') opts.onAnswered(right);
     } }));
     box.append(...btns, ex);
     return box;
@@ -1911,8 +1940,22 @@ function viewToc() {
   const wrong = (S.progress?.wrong || []).filter(id => Model.locate(book, id));
   if (wrong.length) {
     p.append(el('div', { class: 'toc-ch' }, el('h3', { text: `復習リスト（${wrong.length}）` })));
-    p.append(el('div', { class: 'list' }, wrong.map(id => { const L = Model.locate(book, id); return el('button', { class: 'li', type: 'button', onclick: () => gotoBlock(id) },
-      el('div', { class: 'li-main' }, el('div', { class: 'li-t', text: L.node.question || id }), el('div', { class: 'li-s', text: L.card.title }))); })));
+    p.append(el('div', { class: 'list' }, wrong.map(id => {
+      const L = Model.locate(book, id);
+      const body = el('div', { hidden: true, style: { padding: '0 14px 14px' } });
+      const toggle = el('button', { class: 'small-btn', type: 'button', text: '解く', 'aria-expanded': 'false', onclick: () => {
+        const open = body.hidden;
+        if (open && !body.firstChild) {
+          body.append(
+            RENDERERS.quiz(L.node, { onAnswered: right => { if (right) setTimeout(() => { if (S.view !== 'toc') return; const m = $('#main'), y = m.scrollTop; render(); m.scrollTop = y; }, 1200); } }),
+            el('button', { class: 'small-btn', type: 'button', style: { marginTop: '10px' }, text: 'カードへ移動', onclick: () => gotoBlock(id) }));
+        }
+        body.hidden = !open; toggle.setAttribute('aria-expanded', String(open)); toggle.textContent = open ? '閉じる' : '解く';
+      } });
+      return el('div', null,
+        el('div', { class: 'li' }, el('div', { class: 'li-main' }, el('div', { class: 'li-t', text: L.node.question || id }), el('div', { class: 'li-s', text: L.card.title })), toggle),
+        body);
+    })));
   }
   book.chapters.forEach((ch, ci) => {
     const empty = ch.cards.some(c => !c.blocks.length);
@@ -2216,12 +2259,25 @@ function viewLibrary() {
 /* ==========================================================================
    16. RENDER（ヘッダー・タブ・本体）
    ========================================================================== */
+const IMM_CLOSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+function applyImmersive() {
+  const on = !!(S.immersive && S.view === 'read' && S.book);
+  const app = $('#app'); app.classList.toggle('imm', on); app.classList.toggle('imm-tabs', on && S.immTabs);
+  const c = $('#immCtl'); c.innerHTML = ''; c.hidden = !on;
+  if (!on) return;
+  c.append(
+    el('button', { class: 'imm-btn', type: 'button', 'aria-label': S.immTabs ? '下のボタンを隠す' : '下のボタンを表示', 'aria-pressed': String(S.immTabs), html: ICON.toc,
+      onclick: () => { S.immTabs = !S.immTabs; applyImmersive(); } }),
+    el('button', { class: 'imm-btn', type: 'button', 'aria-label': '閲覧をやめる', html: IMM_CLOSE,
+      onclick: () => { S.immersive = false; render(); } }));
+}
 const TABS = [['read', '読む', 'read'], ['toc', '目次', 'toc'], ['ai', 'AI指示', 'ai'], ['consult', '相談', 'chat'], ['library', 'ライブラリ', 'lib']];
 const VIEWS = { read: viewRead, toc: viewToc, ai: viewAI, consult: viewConsult, library: viewLibrary };
 function renderHeader() {
   const h = $('#hdr'); h.innerHTML = '';
   const title = S.view === 'library' ? 'ライブラリ' : S.view === 'ai' ? 'AI指示' : S.view === 'consult' ? '相談' : (S.book ? S.book.title : 'OmniBooks');
   h.append(el('div', { class: 'hdr-mark', 'aria-hidden': 'true', text: '書' }), el('div', { class: 'hdr-title', text: title }));
+  if (S.view === 'read' && S.book) h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '閲覧モード（画面いっぱいに読む）', html: ICON.full, onclick: () => { S.immersive = true; S.immTabs = false; render(); } }));
   if (S.readonly || !S.book) return;
   if (S.view === 'read') h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '編集モード', 'aria-pressed': String(S.editMode), html: ICON.pen, onclick: () => { S.editMode = !S.editMode; render(); } }));
   if (!S.isSample) h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '履歴', html: ICON.hist, onclick: historySheet }));
@@ -2234,7 +2290,7 @@ function renderTabs() {
 function render() {
   Motion.clear(); closeTerm(); closeSheet();
   FIG_NO = computeFigNo(S.book);
-  renderHeader(); renderTabs();
+  renderHeader(); renderTabs(); applyImmersive();
   const main = $('#main'); main.innerHTML = '';
   main.append((VIEWS[S.view] || viewLibrary)());
   main.scrollTop = 0;
