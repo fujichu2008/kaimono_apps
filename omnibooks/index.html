@@ -10,7 +10,7 @@
    findReplace は「対象に1回だけ現れる文字列」のみ置換し、0件・複数件は失敗扱い
  ・部分失敗：成功分だけ反映し、失敗分と構文エラーの再指示プロンプトを自動コピー
  ・AI相談：範囲（ブロック／カード／章／本全体）×観点を選んでプロンプト化
-   返答を貼ると、ワンタップで修正指示に変換できる
+   助言をコピーしてワンタップで修正指示に変換できる
  ・ブロック：本文（マーカー・タップ用語）／要点／表／グラフ（スライダー連動）／数式
    めくり／確認問題（復習リスト）／2Dモーション／3Dモーション（Three.js r128）
  ・モーションは自由コード。sandbox iframe（allow-scripts のみ）で実行する
@@ -31,6 +31,8 @@
  ・取り込みの演出：新しい本は表紙が星とともに現れ、部分修正・追加は上部の帯と「追加／更新」バッジ付きの光る枠で示す
  ・リカバリー子画面：反映できなかった部分があると本文に重ねて表示し、修正プロンプトのコピー→取り込みをその場で行える（閉じると「修正待ち」チップから再開）
  ・起動タイトル：起動時に2秒間、本がめくれて記号が舞うOmniBooksのタイトルを表示（タップで飛ばせる）
+ ・カード単位の生成と途中切れの検知：返答が途中で切れたら検知し、未生成カード1枚分のプロンプトを自動コピー（目次とAI指示からも1枚ずつ生成できる）
+ ・用語集と検索：目次に本の中の検索（一致箇所つき）と、本文の [[用語|定義]] を集めた用語集を表示
 【制約条件】
  ・AIのAPI連携はしない（クリップボード往復のみ）
  ・3DモーションはThree.js r128をCDNから読むため、初回はネット接続が必要
@@ -351,6 +353,14 @@ body.no-scroll{overflow:hidden}
 .bk-cap-p{font-size:10.5px;color:var(--accent);font-weight:600;margin-top:1px;line-height:1.4}
 /* 「つくる」タブ共通の切替。直後の見出しに区切り線を付けない */
 .make-sw + .panel-h{margin-top:14px;padding-top:0;border-top:0}
+/* ===== 本の中の検索・用語集 ===== */
+.srch{margin-top:14px}
+.srch input{width:100%;font:inherit;font-size:16px;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.srch-res{margin-top:8px}
+.srch mark{background:var(--marker-bg);color:inherit;border-radius:2px;padding:0 1px}
+.gloss{margin-top:12px}
+.gloss>summary{font-weight:700;cursor:pointer;padding:6px 0}
+.gl-cards{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 /* ===== 起動タイトル ===== */
 #splash{position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:radial-gradient(circle at 50% 38%,#2B3FA8 0,#141E4A 45%,#0B101B 80%);color:#fff;transition:opacity .4s}
 #splash.out{opacity:0;pointer-events:none}
@@ -1038,7 +1048,17 @@ const Parser = {
     try { return JSON.parse(src); }
     catch (e) {
       try { return JSON.parse(src.replace(/,\s*([}\]])/g, '$1')); }
-      catch (e2) { throw new Error(`JSONとして読めません：${e.message}`); }
+      catch (e2) {
+        /* 途中で切れた返答の検知（閉じていないコードブロック、括弧の数の不一致） */
+        const ticks = '\x60'.repeat(3);
+        const cnt = ch => src.split(ch).length - 1;
+        if ((!fence && text.indexOf(ticks) >= 0) || cnt('{') > cnt('}') || cnt('[') > cnt(']')) {
+          const err = new Error('AIの返答が途中で切れています（出力の上限に達した可能性）');
+          err.truncated = true;
+          throw err;
+        }
+        throw new Error(`JSONとして読めません：${e.message}`);
+      }
     }
   },
   classify(obj) {
@@ -1200,6 +1220,24 @@ const PROMPTS = (() => {
         extra ? `【追加の要望】\n${extra}` : '',
         '', SCHEMA, '',
         `【出力】説明文は書かず、{"model":"…","patches":[{"op":"replaceChapter","target":"${L.node.id}","data":{"title":…,"cards":[…]}}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`
+      ].join('\n');
+    },
+    card(book, cardId, extra) {
+      const L = Model.locate(book, cardId);
+      const isLast = L.index === L.list.length - 1;
+      return [
+        `次の参考書の「${L.node.id} ${L.node.title}」（${L.chapter.id} ${L.chapter.title} の${L.index + 1}枚目）の本文を完成させてください。返答が長くなりすぎないよう、このカード1枚分だけを作ります。`,
+        specText(book), '', '【全体の構成】', outline(book, false), '',
+        '【対象のカード（現在のJSON）】', JSON.stringify(L.node, null, 1), '',
+        '【作業】',
+        '・summary に沿って blocks を作る。カードの id と title は変えない（summary は必要なら調整してよい）。',
+        '・読み物として成立する本文（導入・説明・具体例・つまずきやすい点・まとめ）と、それを支える図版（表・グラフ・2D/3Dモーション）を組み合わせる。分量は【本の設定】の文章量に従う。',
+        '・図版の直前で「何を見るか」を予告し、直後の本文で「何がわかったか」を読み解く。モーションは steps の text に見えるべきものを先に書き、コードをそれに正確に一致させる。',
+        '・本文で図版のステップに言及するときは [[ラベル|@ブロックID:ステップ番号]] の@リンクにする（リンク先の図版には id を明示する）。3Dモーションは各ステップに camera を設定する。',
+        isLast ? '・このカードは章の最後なので、末尾に章全体の確認問題（quiz・選択式）を3〜5問置く。章内の本文で説明した内容を問い、正解位置が偏らないようにする。' : '',
+        extra ? `【追加の要望】\n${extra}` : '',
+        '', SCHEMA, '',
+        `【出力】説明文は書かず、{"model":"…","patches":[{"op":"replaceCard","target":"${L.node.id}","data":{"title":…,"summary":…,"blocks":[…]}}]} のJSONだけを ${FENCE} のコードブロック1つで出力してください。${MODEL_NOTE}`
       ].join('\n');
     },
     fix(book, targetId, instruction, stats) {
@@ -1387,6 +1425,7 @@ function forkIfSample(book) {
   if (!S.isSample) return book;
   book.id = uid('book'); book.createdAt = Date.now();
   S.forkProgress = S.progress ? { toId: book.id, progress: clone(S.progress) } : null;
+  if (S.ai.retryBookId && S.book && S.ai.retryBookId === S.book.id) S.ai.retryBookId = book.id;
   toast('サンプルを複製して編集しました');
   return book;
 }
@@ -2191,14 +2230,71 @@ function genBox(book) {
   const empty = book.chapters.filter(ch => ch.cards.some(c => !c.blocks.length));
   if (!empty.length) return null;
   const next = empty[0];
+  const emptyCards = Model.cardList(book).filter(x => !x.card.blocks.length), nc = emptyCards[0];
   return el('div', { class: 'about' }, el('div', { class: 'about-h', text: '本文の生成' }),
     el('div', { text: `未生成 ${empty.length}章（次：${next.title}）` }),
+    el('div', { class: 'note', style: { margin: '0' }, text: `未生成カード ${emptyCards.length}枚${nc ? `（次：${nc.card.title}）` : ''}` }),
     el('div', { class: 'row' },
       el('button', { class: 'btn', type: 'button', text: '次の章のプロンプトをコピー', onclick: async () => {
         Object.assign(S.ai, { mode: 'chapter', chapter: next.id, prompt: '' });
         toast(await copyText(PROMPTS.chapter(book, next.id, '')) ? 'AIに貼り、返答をコピーしたら『取り込む』を押してください' : 'コピーできませんでした');
       } }),
-      el('button', { class: 'btn primary', type: 'button', text: 'クリップボードから取り込む', onclick: () => importFromClipboard() })));
+      nc ? el('button', { class: 'btn', type: 'button', text: '次のカードだけ（短く）', onclick: async () => {
+        Object.assign(S.ai, { mode: 'chapter', chapter: nc.chapter.id, prompt: '' });
+        toast(await copyText(PROMPTS.card(book, nc.card.id, '')) ? `「${nc.card.title}」1枚分をコピーしました。返答をコピーしたら『取り込む』を押してください` : 'コピーできませんでした');
+      } }) : null),
+    el('button', { class: 'btn primary block', type: 'button', text: 'クリップボードから取り込む', onclick: () => importFromClipboard() }));
+}
+/* ---- 本の中の検索（結果部分だけ描き直す） ---- */
+const plainText = s => String(s ?? '').replace(/\[\[([^\]|]+)\|[^\]]+\]\]/g, '$1').replace(/\*\*/g, '');
+function searchBox(book) {
+  const out = el('div', { class: 'srch-res' });
+  const docs = Model.cardList(book).map((x, idx) => ({ idx, x,
+    text: [x.card.title, x.card.summary, ...x.card.blocks.flatMap(b => [b.text, b.question, b.title, b.problem, b.solution, b.caption])]
+      .filter(v => typeof v === 'string' && v).map(plainText).join('\n') }));
+  const inp = el('input', { type: 'search', placeholder: '本の中を検索', 'aria-label': '本の中を検索' });
+  const flat = t => t.replace(/\s+/g, ' ');
+  let timer = 0;
+  const run = () => {
+    out.innerHTML = '';
+    const q = inp.value.trim(); if (!q) return;
+    const ql = q.toLowerCase(), hits = [];
+    for (const d of docs) { const i = d.text.toLowerCase().indexOf(ql); if (i >= 0) hits.push({ d, i }); if (hits.length >= 30) break; }
+    if (!hits.length) { out.append(el('p', { class: 'note', text: '見つかりませんでした' })); return; }
+    out.append(el('div', { class: 'list' }, hits.map(({ d, i }) => {
+      const s = Math.max(0, i - 20), e = Math.min(d.text.length, i + q.length + 20);
+      return el('button', { class: 'li', type: 'button', onclick: () => { S.view = 'read'; setCard(d.idx); } },
+        el('div', { class: 'li-main' }, el('div', { class: 'li-t', text: d.x.card.title }),
+          el('div', { class: 'li-s' }, (s > 0 ? '…' : '') + flat(d.text.slice(s, i)), el('mark', { text: d.text.slice(i, i + q.length) }), flat(d.text.slice(i + q.length, e)) + (e < d.text.length ? '…' : ''))));
+    })));
+  };
+  inp.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 150); });
+  return el('div', { class: 'srch' }, inp, out);
+}
+/* ---- 用語集（本文の [[用語|定義]] を集める。図版リンクは除く） ---- */
+function glossaryBox(book) {
+  const map = new Map(), re = /\[\[([^\]|]+)\|([^\]]+)\]\]/g;
+  Model.cardList(book).forEach((x, idx) => x.card.blocks.forEach(b => {
+    const srcs = [b.text, b.problem, b.solution, b.hint, b.explain, b.question];
+    if (Array.isArray(b.steps)) b.steps.forEach(s => srcs.push(typeof s === 'string' ? s : (s && s.text)));
+    srcs.forEach(src => {
+      if (typeof src !== 'string') return;
+      re.lastIndex = 0; let m;
+      while ((m = re.exec(src))) {
+        const term = m[1].trim(), def = m[2].trim();
+        if (!term || def.startsWith('@')) continue;
+        const e = map.get(term) || { term, def, cards: [] };
+        if (!e.cards.some(c => c.idx === idx)) e.cards.push({ idx, title: x.card.title });
+        map.set(term, e);
+      }
+    });
+  }));
+  const terms = [...map.values()].sort((a, b) => a.term.localeCompare(b.term, 'ja'));
+  if (!terms.length) return null;
+  return el('details', { class: 'gloss' }, el('summary', { text: `用語集（${terms.length}語）` }),
+    el('div', { class: 'list' }, terms.map(t => el('div', { class: 'li' }, el('div', { class: 'li-main' },
+      el('div', { class: 'li-t', text: t.term }), el('div', { class: 'li-s', text: t.def }),
+      el('div', { class: 'gl-cards' }, t.cards.map(c => el('button', { class: 'small-btn', type: 'button', text: c.title, onclick: () => { S.view = 'read'; setCard(c.idx); } }))))))));
 }
 function progressBox(book) {
   const P = S.progress || {}, read = new Set(P.read || []);
@@ -2304,9 +2400,12 @@ function askSheet(card) {
   } }));
   openSheet(`質問する（${card.title}）`, [form]);
 }
+function toggleOpinions() {
+  S.showOpinions = !S.showOpinions; Storage.setMeta('showOpinions', S.showOpinions); rerenderKeep();
+  toast(S.showOpinions ? '別のAIの見解を表示します' : '別のAIの見解を隠しました');
+}
 function opinionToggle(cls) {
-  return el('button', { class: cls, type: 'button', 'aria-label': '別のAIの見解を表示', 'aria-pressed': String(S.showOpinions), html: ICON.chat,
-    onclick: () => { S.showOpinions = !S.showOpinions; Storage.setMeta('showOpinions', S.showOpinions); rerenderKeep(); toast(S.showOpinions ? '別のAIの見解を表示します' : '別のAIの見解を隠しました'); } });
+  return el('button', { class: cls, type: 'button', 'aria-label': '別のAIの見解を表示', 'aria-pressed': String(S.showOpinions), html: ICON.chat, onclick: toggleOpinions });
 }
 
 /* ==========================================================================
@@ -2470,6 +2569,8 @@ function viewToc() {
   if (!S.readonly) { const gb = genBox(book); if (gb) p.append(gb); }
   p.append(aboutBook(book));
   p.append(progressBox(book));
+  p.append(searchBox(book));
+  { const gl = glossaryBox(book); if (gl) p.append(gl); }
   const tocOps = (book.opinions || []).filter(o => { if (o.target === 'book') return true; const L = Model.locate(book, o.target); return !L || L.kind === 'chapter'; });
   if (S.showOpinions && tocOps.length) {
     const tl = o => { if (o.target === 'book') return '本全体'; const L = Model.locate(book, o.target); return L ? `${L.node.id}「${L.node.title}」` : `${o.target}（対象が見つかりません）`; };
@@ -2527,7 +2628,16 @@ function buildAiPrompt() {
     return PROMPTS.newBook({ theme: a.theme.trim(), level: a.level, goal: a.goal.trim(), tone: a.tone, depth: a.depth || '本格', chapters: clamp(Number(a.chapters) || 4, 1, 12), withFirst: a.withFirst });
   }
   if (!book) { toast('先に本を開いてください'); return null; }
-  if (a.mode === 'chapter') { if (!Model.locate(book, a.chapter)) { toast('章を選んでください'); return null; } return PROMPTS.chapter(book, a.chapter, a.extra.trim()); }
+  if (a.mode === 'chapter') {
+    const L = Model.locate(book, a.chapter);
+    if (!L) { toast('章を選んでください'); return null; }
+    if (a.oneCard && L.kind === 'chapter') {
+      const cd = L.node.cards.find(c => !c.blocks.length) || L.node.cards[0];
+      if (!cd) { toast('この章にはカードがありません'); return null; }
+      return PROMPTS.card(book, cd.id, a.extra.trim());
+    }
+    return PROMPTS.chapter(book, a.chapter, a.extra.trim());
+  }
   if (a.mode === 'fix') {
     if (!Model.locate(book, a.target)) { toast('修正対象を選んでください'); return null; }
     if (!a.instruction.trim()) { toast('修正の指示を入力してください'); return null; }
@@ -2554,7 +2664,7 @@ function verifyPaste() {
       const warnings = Validate.blocks(res.book, Model.changedBlockIds(S.book, res.book));
       a.pending = { kind: 'patches', book: res.book, ok: res.ok, failed: res.failed, warnings, model: parsed.model };
     }
-  } catch (e) { a.pending = { error: e.message }; }
+  } catch (e) { a.pending = { error: e.message, truncated: !!e.truncated }; }
 }
 async function applyPending(mode) {
   const a = S.ai, pd = a.pending; if (!pd || pd.error) return;
@@ -2583,11 +2693,12 @@ async function applyPending(mode) {
   const hasFail = !!(pd.failed.length || errs.length);
   if (hasFail) {
     a.lastRetry = PROMPTS.retry(S.book, pd.failed, errs);
+    a.retryBookId = S.book ? S.book.id : '';
     a.retryInfo = retryInfoOf(pd.failed, errs);
     S.recoverOpen = true;
     const ok = await copyText(a.lastRetry);
     toast(ok ? '一部が反映できませんでした。修正プロンプトをコピーしました' : '一部が反映できませんでした。下の画面から修正できます');
-  } else { a.lastRetry = ''; a.retryInfo = []; S.recoverOpen = false; }
+  } else { a.lastRetry = ''; a.retryInfo = []; a.retryBookId = ''; S.recoverOpen = false; }
   a.pending = null; a.paste = '';
   if (target) gotoBlock(target); else { S.view = 'read'; render(); }
   if (pd.kind === 'book') fxBookBorn(S.book, mode === 'replace');
@@ -2614,6 +2725,20 @@ function pasteFallback(onText) {
   openSheet('クリップボードを直接読めませんでした', [el('p', { class: 'note', text: '下の欄を長押しして貼り付けると、そのまま検証・取り込みを行います。' }), ta]);
   setTimeout(() => ta.focus(), 60);
 }
+/* 途中で切れた返答への対処：未生成カード1枚分のプロンプトをコピーする */
+function nextEmptyCard(book, chId) {
+  if (!book) return null;
+  const list = Model.cardList(book).filter(x => !x.card.blocks.length);
+  return (chId && list.find(x => x.chapter.id === chId)) || list[0] || null;
+}
+async function onTruncated() {
+  if (S.ai.mode === 'outline' || !S.book) { toast('返答が途中で切れました。章の数を減らすか、「第1章の本文も同時に生成する」をオフにして作り直してください'); return; }
+  const t = nextEmptyCard(S.book, S.ai.mode === 'chapter' ? S.ai.chapter : '');
+  if (!t) { toast('返答が途中で切れました。AIに『続きではなく、短く分けて出力して』と依頼してください'); return; }
+  Object.assign(S.ai, { mode: 'chapter', chapter: t.chapter.id, prompt: '' });
+  const ok = await copyText(PROMPTS.card(S.book, t.card.id, ''));
+  toast(ok ? '返答が途中で切れました。カード1枚分のプロンプトをコピーしました（AIに貼って、返答を取り込んでください）' : '返答が途中で切れました。目次の「次のカードだけ（短く）」から生成してください');
+}
 /* AIの返答（JSON）をクリップボードから1タップで検証・反映する */
 async function importFromClipboard(text) {
   const a = S.ai;
@@ -2623,6 +2748,7 @@ async function importFromClipboard(text) {
   a.paste = String(text);
   verifyPaste();
   const pd = a.pending;
+  if (pd && pd.error && pd.truncated) { await onTruncated(); render(); return; }
   if (!pd || pd.error) { toast(pd && pd.error ? pd.error : '検証できませんでした'); render(); return; }
   if (pd.kind === 'book') {
     let mode = 'new';
@@ -2633,6 +2759,7 @@ async function importFromClipboard(text) {
   if (!pd.ok.length) {
     const errs = pd.warnings.filter(w => w.level === 'error');
     a.lastRetry = PROMPTS.retry(S.book, pd.failed, errs);
+    a.retryBookId = S.book ? S.book.id : '';
     a.retryInfo = retryInfoOf(pd.failed, errs);
     S.recoverOpen = true;
     const ok = await copyText(a.lastRetry);
@@ -2686,7 +2813,8 @@ function viewAI() {
   } else if (a.mode === 'chapter') {
     if (!Model.locate(book, a.chapter)) a.chapter = book.chapters[0]?.id || '';
     form.append(field('生成する章', bindSelect(a, 'chapter', book.chapters.map(ch => [ch.id, `${ch.id}　${ch.title}（${ch.cards.length}カード）`]))),
-      field('追加の要望（任意）', bindInput(a, 'extra', { tag: 'textarea', placeholder: '例：3Dモーションを1つ以上入れる、例題を多めに', style: { minHeight: '80px' } })));
+      field('追加の要望（任意）', bindInput(a, 'extra', { tag: 'textarea', placeholder: '例：3Dモーションを1つ以上入れる、例題を多めに', style: { minHeight: '80px' } })),
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: a.oneCard ? true : null, onchange: e => { a.oneCard = e.target.checked; } }), 'カード1枚ずつ生成する（返答が途中で切れるとき）'));
   } else if (a.mode === 'fix') {
     if (!Model.locate(book, a.target)) a.target = Model.cardList(book)[S.cardIdx]?.card.id || '';
     form.append(field('修正対象', bindSelect(a, 'target', targetOptions(book, true))),
@@ -2698,7 +2826,7 @@ function viewAI() {
   }
   const pre = el('textarea', { class: 'code', readonly: true, value: a.prompt });
   const det = el('details', { class: 'preview', hidden: a.prompt ? null : true }, el('summary', { text: `プロンプトを確認（${a.prompt.length}文字）` }), pre);
-  const steps = el('p', { class: 'note', hidden: !(a.prompt && a.mode === 'outline'), text: '1. AIに貼る → 2. 返答全体をコピー → 3. 下の欄に貼って検証 → 4. 反映' });
+  const steps = el('p', { class: 'note', hidden: !(a.prompt && a.mode === 'outline'), text: '1. AIに貼る → 2. 返答全体をコピー → 3.『クリップボードから取り込む』を押す' });
   form.append(el('button', { class: 'btn primary block', type: 'button', text: 'プロンプトをコピー', onclick: async () => {
     const text = buildAiPrompt(); if (!text) return;
     a.prompt = text; pre.value = text; det.hidden = false; det.querySelector('summary').textContent = `プロンプトを確認（${text.length}文字）`;
@@ -2839,17 +2967,22 @@ function viewConsult() {
     toast(await copyText(c.prompt) ? 'コピーしました。AIに貼り付けてください' : 'コピーできませんでした');
   } }));
   p.append(el('h2', { class: 'panel-h', text: '助言から修正指示へ' }));
-  const ta = bindInput(c, 'answer', { tag: 'textarea', placeholder: 'AIの助言を貼り付け' });
-  p.append(ta, el('div', { class: 'row' },
-    el('button', { class: 'btn', type: 'button', text: '貼り付け', onclick: async () => { const t = await readClipboard(); if (t == null) { toast('欄を長押しして貼り付けてください'); return; } c.answer = t; ta.value = t; } }),
-    el('button', { class: 'btn primary', type: 'button', text: '修正指示をつくる', onclick: () => {
-      if (!c.answer.trim()) { toast('助言を貼り付けてください'); return; }
-      const instr = `次の助言のうち妥当なものを反映してください（迷う点は控えめに）：\n${c.answer.trim()}`;
-      const id = scopeId();
-      if (c.scope === 'book' || !id) Object.assign(S.ai, { mode: 'free', free: instr, prompt: '' });
-      else Object.assign(S.ai, { mode: 'fix', target: id, instruction: instr, prompt: '' });
-      setView('ai');
-    } })));
+  const toFix = text => {
+    const ans = String(text || '').trim();
+    if (!ans) { toast('クリップボードが空です。AIの助言をコピーしてください'); return; }
+    c.answer = ans;
+    const instr = `次の助言のうち妥当なものを反映してください（迷う点は控えめに）：\n${ans}`;
+    const id = scopeId();
+    if (c.scope === 'book' || !id) Object.assign(S.ai, { mode: 'free', free: instr, prompt: '' });
+    else Object.assign(S.ai, { mode: 'fix', target: id, instruction: instr, prompt: '' });
+    setView('ai');
+  };
+  p.append(el('p', { class: 'note', text: 'AIの助言をコピーしてから押すと、その助言を反映する修正指示をつくります。' }),
+    el('button', { class: 'btn primary block', type: 'button', text: '助言をクリップボードから修正指示へ', onclick: async () => {
+      const t = await readClipboard();
+      if (t == null) { pasteFallback(toFix); return; }
+      toFix(t);
+    } }));
   return p;
 }
 
@@ -2861,7 +2994,7 @@ function bookMenu(book, isSample) {
   if (!isSample) items.push({ label: '表紙をAIで作り直す', onClick: async () => {
     const ok = await copyText(PROMPTS.cover(Model.normalize(clone(book))));
     await openBook(book, false); setView('ai');
-    toast(ok ? '表紙の指示をコピーしました。AIに貼り、返答を下の欄に貼り付けてください' : 'コピーできませんでした。「全体への指示」で表紙を依頼してください');
+    toast(ok ? '表紙の指示をコピーしました。AIに貼り、返答をコピーしたら『クリップボードから取り込む』を押してください' : 'コピーできませんでした。「全体への指示」で表紙を依頼してください');
   } });
   items.push({ label: '閲覧用HTMLを書き出す', onClick: () => exportReader(book) }, { label: 'JSONを書き出す', onClick: () => exportJson(book) });
   if (!isSample) items.push({ label: 'この本を削除', danger: true, onClick: async () => {
@@ -3075,12 +3208,23 @@ const IMM_CLOSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
 const FS_STEPS = [[0.9, '小'], [1, '標準'], [1.15, '大'], [1.3, '特大']];
 const AA_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 19 8.5 5 14 19M5.2 14h6.6"/><path d="M15 19l3.5-9 3.5 9M16.2 16h4.6"/></svg>';
 function applyFontScale() { const app = document.getElementById('app'); if (app) app.style.setProperty('--fs', String(S.fontScale || 1)); }
+function cycleFont() {
+  const i = FS_STEPS.findIndex(s => s[0] === S.fontScale), nx = FS_STEPS[(i + 1) % FS_STEPS.length];
+  S.fontScale = nx[0]; Storage.setMeta('fontScale', S.fontScale); applyFontScale();
+  toast(`文字サイズ：${nx[1]}`);
+}
 function fontButton(cls) {
-  return el('button', { class: cls, type: 'button', 'aria-label': '文字サイズ', html: AA_ICON, onclick: () => {
-    const i = FS_STEPS.findIndex(s => s[0] === S.fontScale), nx = FS_STEPS[(i + 1) % FS_STEPS.length];
-    S.fontScale = nx[0]; Storage.setMeta('fontScale', S.fontScale); applyFontScale();
-    toast(`文字サイズ：${nx[1]}`);
-  } });
+  return el('button', { class: cls, type: 'button', 'aria-label': '文字サイズ', html: AA_ICON, onclick: cycleFont });
+}
+/* 読むビューのヘッダー「⋯」：文字サイズ・見解・編集モード・履歴 */
+function readMenu() {
+  if (!S.book) return;
+  const fsL = (FS_STEPS.find(s => s[0] === S.fontScale) || [1, '標準'])[1];
+  const items = [{ label: `文字サイズ：${fsL}（タップで切り替え）`, onClick: cycleFont }];
+  if ((S.book.opinions || []).length) items.push({ label: `別のAIの見解：${S.showOpinions ? '表示中' : '非表示'}`, onClick: toggleOpinions });
+  if (!S.readonly) items.push({ label: `編集モード：${S.editMode ? 'オン' : 'オフ'}`, onClick: () => { S.editMode = !S.editMode; render(); } });
+  if (!S.readonly && !S.isSample) items.push({ label: '履歴', onClick: historySheet });
+  openSheet('その他の操作', items);
 }
 /* ---- 起動タイトル（2秒。タップで飛ばせる） ---- */
 function showSplash() {
@@ -3133,7 +3277,7 @@ function renderRecovery() {
   const box = $('#recover'); if (!box) return;
   box.innerHTML = ''; box.className = '';
   const a = S.ai;
-  if (S.readonly || !a.lastRetry || !S.book) { box.hidden = true; return; }
+  if (S.readonly || !a.lastRetry || !S.book || a.retryBookId !== S.book.id) { box.hidden = true; return; }
   box.hidden = false;
   const info = Array.isArray(a.retryInfo) ? a.retryInfo : [];
   const close = () => { S.recoverOpen = false; renderRecovery(); };
@@ -3174,11 +3318,12 @@ function renderHeader() {
   const h = $('#hdr'); h.innerHTML = '';
   const title = S.view === 'library' ? '本棚' : (S.view === 'ai' || S.view === 'consult') ? 'つくる' : (S.book ? S.book.title : 'OmniBooks');
   h.append(el('div', { class: 'hdr-mark', 'aria-hidden': 'true', text: '書' }), el('div', { class: 'hdr-title', text: title }));
-  if (S.view === 'read' && S.book) h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '閲覧モード（画面いっぱいに読む）', html: ICON.full, onclick: () => { S.immersive = true; S.immTabs = false; render(); } }));
-  if (S.view === 'read' && S.book && (S.book.opinions || []).length) h.append(opinionToggle('hdr-btn'));
-  if (S.view === 'read' && S.book) h.append(fontButton('hdr-btn'));
+  if (S.view === 'read' && S.book) {
+    h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '閲覧モード（画面いっぱいに読む）', html: ICON.full, onclick: () => { S.immersive = true; S.immTabs = false; render(); } }),
+      el('button', { class: 'hdr-btn', type: 'button', 'aria-label': 'その他の操作', 'aria-pressed': String(S.editMode && !S.readonly), html: ICON.dots, onclick: readMenu }));
+    return;
+  }
   if (S.readonly || !S.book) return;
-  if (S.view === 'read') h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '編集モード', 'aria-pressed': String(S.editMode), html: ICON.pen, onclick: () => { S.editMode = !S.editMode; render(); } }));
   if (!S.isSample) h.append(el('button', { class: 'hdr-btn', type: 'button', 'aria-label': '履歴', html: ICON.hist, onclick: historySheet }));
 }
 function renderTabs() {
