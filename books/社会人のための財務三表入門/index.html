@@ -294,6 +294,11 @@ body.no-scroll{overflow:hidden}
 .bk-open:active{transform:translateY(-4px) rotate(-1.5deg)}
 .bk-open::after{content:"";position:absolute;inset:0;border-radius:3px 6px 6px 3px;pointer-events:none;background:linear-gradient(90deg,rgba(0,0,0,.38) 0,rgba(255,255,255,.22) 3%,rgba(0,0,0,.14) 7%,transparent 14%),linear-gradient(180deg,rgba(255,255,255,.1),transparent 30%,rgba(0,0,0,.12))}
 .bk-cover{display:block;width:100%;aspect-ratio:5/7;border-radius:3px 6px 6px 3px;background:var(--surface);object-fit:cover}
+/* 本棚の並べ替え（長押し→ドラッグ） */
+.bk-open{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.bk.bk-dragging{opacity:.35}
+.bk.bk-drop .bk-open{outline:3px solid var(--marker);outline-offset:3px}
+.bk-ghost{position:fixed;z-index:97;pointer-events:none;border-radius:3px 6px 6px 3px;object-fit:cover;box-shadow:0 18px 30px rgba(0,0,0,.45);transform:scale(1.08) rotate(-2deg);opacity:.95}
 .bk-dots{position:absolute;right:3px;top:3px;width:30px;height:30px;border:0;border-radius:50%;background:rgba(10,14,24,.55);color:#fff;display:grid;place-items:center;padding:0;z-index:2}
 .bk-dots svg{width:16px;height:16px}
 .bk-tags{position:absolute;left:0;bottom:7%;display:flex;flex-direction:column;gap:3px;z-index:2;pointer-events:none}
@@ -1410,8 +1415,20 @@ const S = {
    11. CONTROLLERS（状態更新と保存の窓口）
    ========================================================================== */
 function setView(v) { if (v === 'ai' || v === 'consult') S.lastMake = v; S.view = v; render(); }
+/* 本棚の並び順（meta 'shelfOrder'：本IDの配列）。保存順を正とし、未登録の本（新規・複製・復元）は先頭に更新日の新しい順で置く。開く・編集では並びを変えない */
+async function shelfSort(books) {
+  let saved = null;
+  try { saved = await Storage.getMeta('shelfOrder'); } catch (e) { saved = null; }
+  const order = Array.isArray(saved) ? saved.map(String) : [];
+  const pos = new Map(order.map((id, i) => [id, i]));
+  const fresh = books.filter(b => !pos.has(String(b.id))).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const known = books.filter(b => pos.has(String(b.id))).sort((a, b) => pos.get(String(a.id)) - pos.get(String(b.id)));
+  const out = [...fresh, ...known], ids = out.map(b => String(b.id));
+  if (ids.join('\n') !== order.join('\n')) { try { await Storage.setMeta('shelfOrder', ids); } catch (e) { /* 保存できなくても表示は続行 */ } }
+  return out;
+}
 async function refreshBooks() {
-  S.books = (await Storage.getBooks()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  S.books = await shelfSort(await Storage.getBooks());
   const map = {}, all = [...S.books, ...SAMPLE_BOOKS];
   const ps = await Promise.all(all.map(b => Storage.getProgress(b.id).catch(() => null)));
   all.forEach((b, i) => { if (ps[i]) map[b.id] = ps[i]; });
@@ -3251,13 +3268,74 @@ async function openFromShelf(btn, book, isSample) {
     ov.remove();
   }
 }
+/* ---- 本棚の並べ替え（自分の本のみ。長押し→ドラッグ→離した本の位置へ移動） ---- */
+const SHELF_DRAG = { timer: 0, active: null, suppress: false };
+async function moveShelfBook(fromId, toId) {
+  const ids = S.books.map(b => b.id), from = ids.indexOf(fromId), to = ids.indexOf(toId);
+  if (from < 0 || to < 0 || from === to) return;
+  const [moved] = S.books.splice(from, 1);
+  S.books.splice(to, 0, moved);
+  try { await Storage.setMeta('shelfOrder', S.books.map(b => String(b.id))); } catch (e) { toast('並び順を保存できませんでした'); }
+  rerenderKeep();
+}
+function shelfDragStart(btn, cell, book, pid, x, y) {
+  const img = btn.querySelector('.bk-cover'); if (!img) return;
+  const r = img.getBoundingClientRect();
+  const ghost = el('img', { class: 'bk-ghost', src: img.src, alt: '', draggable: 'false', style: { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' } });
+  document.body.append(ghost);
+  cell.classList.add('bk-dragging');
+  try { btn.setPointerCapture(pid); } catch (e) { /* noop */ }
+  try { if (navigator.vibrate) navigator.vibrate(15); } catch (e) { /* noop */ }
+  const d = SHELF_DRAG.active = { id: book.id, ox: x - r.left, oy: y - r.top, over: null };
+  SHELF_DRAG.suppress = true;
+  const move = e => {
+    if (e.pointerId !== pid) return;
+    ghost.style.left = (e.clientX - d.ox) + 'px'; ghost.style.top = (e.clientY - d.oy) + 'px';
+    const m = $('#main'), mr = m.getBoundingClientRect();
+    if (e.clientY < mr.top + 48) m.scrollTop -= 12; else if (e.clientY > mr.bottom - 48) m.scrollTop += 12;
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    const over = hit && hit.closest('.bk[data-shelf-id]');
+    const t = over && over !== cell ? over : null;
+    if (t !== d.over) { if (d.over) d.over.classList.remove('bk-drop'); d.over = t; if (t) t.classList.add('bk-drop'); }
+  };
+  const end = e => {
+    if (e.pointerId !== pid) return;
+    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', end); window.removeEventListener('pointercancel', end);
+    const target = e.type === 'pointerup' && d.over ? d.over.dataset.shelfId : null;
+    ghost.remove(); cell.classList.remove('bk-dragging'); if (d.over) d.over.classList.remove('bk-drop');
+    SHELF_DRAG.active = null;
+    setTimeout(() => { SHELF_DRAG.suppress = false; }, 350);
+    if (target) moveShelfBook(d.id, target);
+  };
+  window.addEventListener('pointermove', move); window.addEventListener('pointerup', end); window.addEventListener('pointercancel', end);
+}
+function shelfDragBind(btn, cell, book) {
+  let sx = 0, sy = 0, pid = null;
+  const cancelWait = () => { clearTimeout(SHELF_DRAG.timer); SHELF_DRAG.timer = 0; pid = null; };
+  btn.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || SHELF_DRAG.active || bookAnimBusy) return;
+    pid = e.pointerId; sx = e.clientX; sy = e.clientY;
+    clearTimeout(SHELF_DRAG.timer);
+    SHELF_DRAG.timer = setTimeout(() => { SHELF_DRAG.timer = 0; const p = pid; pid = null; if (p != null) shelfDragStart(btn, cell, book, p, sx, sy); }, 450);
+  });
+  btn.addEventListener('pointermove', e => {
+    if (SHELF_DRAG.active || e.pointerId !== pid || !SHELF_DRAG.timer) return;
+    if (Math.hypot(e.clientX - sx, e.clientY - sy) > 10) cancelWait();
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => btn.addEventListener(t, e => { if (!SHELF_DRAG.active && e.pointerId === pid) cancelWait(); }));
+  btn.addEventListener('contextmenu', e => e.preventDefault());
+  btn.addEventListener('touchmove', e => { if (SHELF_DRAG.active) e.preventDefault(); }, { passive: false });
+}
 function bookCell(book, isSample) {
   const cur = S.book && S.book.id === book.id;
-  return el('div', { class: 'bk' },
-    el('button', { class: 'bk-open', type: 'button', 'aria-label': `${book.title} を開く`, onclick: e => openFromShelf(e.currentTarget, book, isSample) },
-      el('img', { class: 'bk-cover', src: coverUrl(book), alt: `${book.title} の表紙`, draggable: 'false' })),
+  const btn = el('button', { class: 'bk-open', type: 'button', 'aria-label': `${book.title} を開く`, onclick: e => { if (SHELF_DRAG.suppress || SHELF_DRAG.active) return; openFromShelf(e.currentTarget, book, isSample); } },
+    el('img', { class: 'bk-cover', src: coverUrl(book), alt: `${book.title} の表紙`, draggable: 'false' }));
+  const cell = el('div', { class: 'bk', 'data-shelf-id': isSample ? null : book.id },
+    btn,
     el('div', { class: 'bk-tags' }, isSample ? el('span', { class: 'bk-tag', text: 'サンプル' }) : null, cur ? el('span', { class: 'bk-tag', text: '読書中' }) : null),
     el('button', { class: 'bk-dots', type: 'button', 'aria-label': `${book.title} の操作`, html: ICON.dots, onclick: () => bookMenu(book, isSample) }));
+  if (!isSample && !S.readonly) shelfDragBind(btn, cell, book);
+  return cell;
 }
 /* 本棚用の正規化済みの本（キー：本ID、updatedAt が同じなら再利用。読み取り専用で使う） */
 const NORM_CACHE = new Map();
@@ -3294,7 +3372,10 @@ function viewLibrary() {
   p.append(el('h2', { class: 'panel-h', text: '自分の本' }));
   { const rb = reviewBanner(); if (rb) p.append(rb); }
   p.append(el('button', { class: 'btn primary block', type: 'button', text: '新しい本をつくる', onclick: () => { Object.assign(S.ai, { mode: 'outline', prompt: '' }); setView('ai'); } }));
-  if (S.books.length) p.append(shelfView(S.books, false));
+  if (S.books.length) {
+    p.append(shelfView(S.books, false));
+    if (S.books.length > 1) p.append(el('p', { class: 'note', text: '本を長押ししてから動かすと、並び順を入れ替えられます。' }));
+  }
   else p.append(el('p', { class: 'note', text: 'まだ本がありません。「新しい本をつくる」でテーマを入れると、AIへの指示文ができます。' }));
   p.append(el('h2', { class: 'panel-h', text: 'サンプル' }));
   p.append(shelfView(SAMPLE_BOOKS, true));
