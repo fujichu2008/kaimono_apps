@@ -1,0 +1,2766 @@
+<!DOCTYPE html>
+<!--
+=====================================================================
+ Tokyo Commute — 日本の日常   (single-file HTML / Three.js r128)
+=====================================================================
+【作成内容】
+ ・屋根を切り取った通勤電車（E233系風・中央線オレンジ）を上から見て、
+   スワイプで乗客を奥へ寄せて空間を作り、駅ごとにホームの行列を乗せる。
+ ・3駅（吉祥寺→中野→新宿）の後、最終駅（四ツ谷）でカメラが横視点へ移動。
+   上スワイプでドアから押し込み、ドアが閉まった時点の乗車人数がスコア。
+ ・乗客は1人1メッシュに結合した精緻なプリミティブ人体（髪型・スーツ/コート/
+   私服・前抱えリュック・ビジネスバッグ・眼鏡・マスク・つり革を持つ腕）。
+ ・圧迫度（重なり量＋密集度）で表情が4段階（平常→不満→苦しい→限界）に変化。
+   座席の乗客も前に立つ人の圧で表情が変わる。発車・停車の慣性で車内がよろける。
+ ・文字説明は最小限。英語＋日本語の駅名標デザインで海外プレイヤーにも通じる構成。
+
+【制約条件】
+ ・three.js r128 を cdnjs から読み込み（オンライン必須）。フォントは Google Fonts、
+   読めない環境でもシステムフォントで動作。
+ ・音声：Sound モジュールに集約（WebAudio合成の効果音＋speechSynthesisのアナウンス）。
+   ゲーム側は Sound.playSfx / announce / setTrainSpeed / setCrowd / setPain のみ呼ぶ。非対応環境では無音で継続。
+   進行イベントは PHASES の enter() に集約しているので、将来 playSfx 等を差し込む場所が明確。
+ ・保存はベストスコアのみ localStorage（失敗しても継続）。
+ ・タイトル表記は “Tokyo Comute” → “Tokyo Commute” に綴りを補正。
+
+【拡張ポイント】
+ ・駅・難易度：ROUTE / STAGES / FINAL を編集するだけで追加・調整可。
+ ・見た目：PALETTE と makeAppearance()、表情は drawFace() のみで完結。
+ ・物理：CFG.phys / CFG.hand / CFG.push に定数を集約。
+
+【改善提案】
+ ・押し屋（駅員）キャラの追加、乗車率に応じた称号の拡張、ランキング共有。
+ ・端末性能に応じた影OFF／人数上限の自動調整。
+=====================================================================
+-->
+<html lang="en">
+<head>
+<!-- APPSTUDIO_PWA_HEAD_START -->
+<link rel="manifest" href="./manifest.webmanifest">
+<meta name="theme-color" content="#cfdde9">
+<link rel="apple-touch-icon" href="./icons/icon-192.png">
+<!-- APPSTUDIO_PWA_HEAD_END -->
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#cfdde9">
+<title>Tokyo Commute — 日本の通勤</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&family=DotGothic16&family=Noto+Sans+JP:wght@500;900&display=swap" rel="stylesheet">
+<style>
+:root{
+  --line:#f15a22;      /* Chuo line orange */
+  --sign:#fbfbf8;      /* station sign white */
+  --ink:#1e2024;
+  --led:#ffb23a;
+  --hanko:#c8282e;
+  --concrete:#b7b2a6;
+  --latin:'Barlow Condensed','Arial Narrow',system-ui,sans-serif;
+  --jp:'Noto Sans JP','Hiragino Sans','Yu Gothic',system-ui,sans-serif;
+  --dot:'DotGothic16',ui-monospace,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#cfdde9;font-family:var(--jp);color:var(--ink);
+  -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+#view{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.hidden{display:none!important}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+
+/* ---------- HUD ---------- */
+#hud{position:fixed;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top) + 10px) 12px 0;
+  display:flex;justify-content:space-between;align-items:flex-start;gap:10px;pointer-events:none}
+.mini-sign{background:var(--sign);border-radius:4px;overflow:hidden;min-width:120px;text-align:center;
+  box-shadow:0 1px 0 #d7d7d2,0 8px 20px rgba(30,32,36,.18)}
+.mini-sign .jp{font-weight:900;font-size:21px;letter-spacing:.12em;padding:6px 14px 0 calc(14px + .12em)}
+.mini-sign .en{font-family:var(--latin);font-weight:500;font-size:14px;letter-spacing:.08em;color:#4b4e55;padding:0 14px 5px}
+.mini-sign .band{height:6px;background:var(--line)}
+.led{background:#141518;border-radius:4px;padding:6px 12px 6px 10px;display:flex;align-items:center;gap:9px;
+  color:var(--led);font-family:var(--dot);box-shadow:inset 0 0 0 2px #2a2c31,0 8px 20px rgba(30,32,36,.25)}
+.led svg{width:22px;height:22px;fill:var(--led);flex:none}
+.led .num{font-size:34px;line-height:1;letter-spacing:.04em;text-shadow:0 0 9px rgba(255,170,40,.55);transition:transform .12s}
+.led .num.bump{transform:scale(1.18)}
+.led .load{font-size:13px;color:#8be68f;line-height:1.1;text-align:right}
+.led .load b{display:block;font-weight:400;font-size:18px}
+#stress{position:fixed;right:12px;top:calc(env(safe-area-inset-top) + 61px);width:150px;height:6px;border-radius:3px;
+  background:rgba(20,21,24,.55);overflow:hidden;pointer-events:none}
+#sFill{height:100%;width:100%;background:#3fbf6a;transform-origin:left center;transform:scaleX(0);transition:background .2s}
+#tBar{position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 72px);height:5px;border-radius:3px;
+  background:rgba(30,32,36,.16);overflow:hidden;pointer-events:none}
+#tFill{height:100%;width:100%;background:var(--line);transform-origin:left center}
+#tBar.warn #tFill{background:#e33;animation:blink .35s steps(2) infinite}
+@keyframes blink{50%{opacity:.35}}
+
+#delayTag{position:fixed;left:12px;top:calc(env(safe-area-inset-top) + 82px);font-family:var(--dot);font-size:14px;color:#ffd34d;
+  background:rgba(20,21,24,.78);border-radius:3px;padding:2px 8px;pointer-events:none;text-shadow:0 0 6px rgba(255,180,40,.5)}
+#goals{position:fixed;left:12px;top:calc(env(safe-area-inset-top) + 108px);display:flex;gap:5px;pointer-events:none}
+#goals .gc{min-width:30px;height:24px;padding:0 7px;border-radius:12px;display:flex;align-items:center;justify-content:center;
+  font-weight:900;font-size:14px;color:#fff;background:rgba(110,114,122,.85);box-shadow:0 2px 6px rgba(30,32,36,.25);transition:background .2s}
+#goals .gc.ok{background:#2f9b5a}
+#goals .gc.ng{background:#d23a3a}
+
+/* ---------- Banner ---------- */
+#banner{position:fixed;left:50%;top:40%;transform:translate(-50%,-50%) scale(.96);text-align:center;pointer-events:none;
+  opacity:0;transition:opacity .25s,transform .25s;white-space:nowrap}
+#banner.show{opacity:1;transform:translate(-50%,-50%) scale(1)}
+#banner .b-main{font-weight:900;font-size:clamp(34px,10vw,68px);letter-spacing:.1em;color:#fff;
+  text-shadow:0 3px 0 rgba(30,32,36,.28),0 0 26px rgba(30,32,36,.4)}
+#banner .b-sub{font-family:var(--latin);font-weight:700;font-size:clamp(16px,4.6vw,26px);letter-spacing:.14em;color:#fff;
+  text-shadow:0 2px 10px rgba(30,32,36,.5);margin-top:2px}
+#banner.alert .b-main{color:#ffd34d}
+#pop{position:fixed;white-space:nowrap;left:50%;top:30%;transform:translate(-50%,0);font-family:var(--dot);font-size:40px;color:var(--led);
+  text-shadow:0 0 12px rgba(255,170,40,.8),0 2px 0 #3a2400;pointer-events:none;opacity:0}
+#pop.go{animation:popup .7s ease-out}
+@keyframes popup{0%{opacity:1;transform:translate(-50%,10px) scale(.8)}100%{opacity:0;transform:translate(-50%,-50px) scale(1.2)}}
+
+/* ---------- Gesture hints (icon only) ---------- */
+.hint{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 13%);transform:translateX(-50%);pointer-events:none;
+  width:160px;height:110px;opacity:0;transition:opacity .3s}
+.hint.show{opacity:1}
+.hint svg{width:100%;height:100%;overflow:visible}
+#hintSwipe .hand{animation:swipe 1.4s ease-in-out infinite}
+@keyframes swipe{0%{transform:translateX(-38px)}60%{transform:translateX(38px)}100%{transform:translateX(38px);opacity:0}}
+#hintPush{width:240px;height:165px}
+#hintPush .arrow{animation:shove .7s ease-in-out infinite}
+@keyframes shove{0%,100%{transform:translateY(14px)}50%{transform:translateY(-14px)}}
+
+/* ---------- Title: a station name sign ---------- */
+#title{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:26px;
+  padding:20px;background:linear-gradient(180deg,rgba(207,221,233,0) 30%,rgba(30,32,36,.38))}
+.ekimei{width:min(600px,92vw);background:var(--sign);border-radius:6px;overflow:hidden;position:relative;
+  box-shadow:0 2px 0 #d5d5d0,0 26px 60px rgba(30,32,36,.3)}
+.ekimei .name{font-family:var(--latin);font-weight:700;font-size:clamp(44px,13vw,86px);letter-spacing:.02em;line-height:1;
+  text-align:center;padding:24px 16px 0}
+.ekimei .sub{font-weight:900;text-align:center;font-size:clamp(18px,5vw,25px);letter-spacing:.6em;padding:10px 0 16px .6em}
+.ekimei .band{background:var(--line);color:#fff;display:flex;justify-content:space-between;align-items:center;
+  padding:9px 18px;font-family:var(--latin);font-weight:700;font-size:17px;letter-spacing:.06em}
+.ekimei .band span:first-child::before{content:'◀ '}.ekimei .band span:last-child::after{content:' ▶'}
+#startBtn{display:flex;align-items:center;gap:14px;padding:14px 34px 14px 26px;border-radius:12px;
+  background:linear-gradient(135deg,#2f9b5a,#1d7a44);color:#fff;font-family:var(--latin);font-weight:700;font-size:28px;letter-spacing:.08em;
+  box-shadow:0 5px 0 #145a31,0 16px 30px rgba(20,90,49,.35);transition:transform .08s,box-shadow .08s}
+#startBtn:active{transform:translateY(4px);box-shadow:0 1px 0 #145a31,0 8px 18px rgba(20,90,49,.3)}
+#startBtn svg{width:34px;height:34px}
+#drunkBar{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 140px);transform:translateX(-50%);z-index:5;pointer-events:none;
+  background:#c62828;color:#fff;font-weight:900;font-size:20px;letter-spacing:.06em;padding:6px 16px;border-radius:20px;border:3px solid #fff;
+  box-shadow:0 4px 14px rgba(0,0,0,.4);white-space:nowrap;animation:blink .6s steps(2) infinite}
+.bestline{font-family:var(--dot);color:#fff;font-size:17px;text-shadow:0 1px 4px rgba(0,0,0,.5);min-height:1em}
+
+/* ---------- Result: a commuter pass ---------- */
+#result{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(30,32,36,.45)}
+.pass{width:min(420px,92vw);border-radius:14px;overflow:hidden;position:relative;background:
+  repeating-linear-gradient(115deg,#e6f1ea 0 6px,#eef6f0 6px 12px);box-shadow:0 30px 70px rgba(0,0,0,.4)}
+.pass .head{background:var(--line);color:#fff;padding:10px 18px;display:flex;justify-content:space-between;align-items:baseline;
+  font-family:var(--latin);font-weight:700;font-size:18px;letter-spacing:.05em}
+.pass .head small{font-family:var(--jp);font-weight:500;font-size:13px}
+.pass .body{padding:20px 22px 18px;position:relative}
+.pass .route{font-weight:900;font-size:20px;letter-spacing:.08em}
+.pass .route small{display:block;font-family:var(--latin);font-weight:500;font-size:14px;letter-spacing:.04em;color:#555}
+.pass .score{display:flex;align-items:baseline;gap:10px;margin-top:14px}
+.pass .score .n{font-family:var(--latin);font-weight:700;font-size:92px;line-height:.9}
+.pass .score .u{font-weight:900;font-size:22px}
+.pass .score .u small{display:block;font-family:var(--latin);font-weight:500;font-size:14px;color:#555}
+.pass .meta{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:10px;font-family:var(--latin);font-size:16px;color:#333}
+.pass .bd{margin-top:8px;font-family:var(--latin);font-size:14px;line-height:1.35;color:#444;white-space:pre-line}
+.pass .badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.pass .badges span{border:2px solid var(--hanko);color:var(--hanko);border-radius:6px;padding:1px 7px;font-weight:900;font-size:13px;
+  background:rgba(255,255,255,.6);line-height:1.2}
+.pass .badges small{display:block;font-family:var(--latin);font-weight:700;font-size:10px;letter-spacing:.04em}
+.pass .route .daily{font-size:12px;background:var(--line);color:#fff;border-radius:3px;padding:1px 6px;vertical-align:middle;letter-spacing:.04em;margin-left:4px}
+.pass .meta b{font-size:24px;color:var(--ink)}
+.hanko{position:absolute;right:20px;top:22px;width:104px;height:104px;border:4px solid var(--hanko);border-radius:50%;
+  color:var(--hanko);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  transform:rotate(-14deg);opacity:.88;line-height:1.05;padding:8px}
+.hanko b{font-weight:900;font-size:19px;letter-spacing:.04em}
+.hanko span{font-family:var(--latin);font-weight:700;font-size:13px;margin-top:3px}
+.hanko.stamp{animation:stamp .35s cubic-bezier(.3,1.6,.5,1)}
+@keyframes stamp{0%{transform:rotate(-14deg) scale(2.2);opacity:0}100%{transform:rotate(-14deg) scale(1);opacity:.88}}
+.ontime{position:absolute;right:16px;top:132px;width:112px;text-align:center;color:var(--hanko);font-weight:900;font-size:14px;line-height:1.1}
+.ontime span{display:block;font-family:var(--latin);font-weight:700;font-size:12px}
+.pass .actions{display:flex;gap:12px;padding:0 22px 22px}
+.pass .actions button{flex:1;display:flex;align-items:center;justify-content:center;height:54px;border-radius:10px;
+  background:var(--ink);color:#fff}
+.pass .actions button.primary{background:#1d7a44}
+.pass .actions svg{width:26px;height:26px;fill:none;stroke:#fff;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+/* ---------- View controls (user-switched camera) ---------- */
+#viewCtl{position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom) + 16px);display:flex;gap:10px;align-items:center}
+#viewCtl .ctl{width:60px;height:60px;border-radius:50%;background:var(--sign);display:flex;align-items:center;justify-content:center;
+  box-shadow:0 2px 0 #d5d5d0,0 10px 22px rgba(30,32,36,.28);touch-action:manipulation}
+#viewCtl .ctl:active{transform:scale(.94)}
+#viewCtl .ctl svg{width:34px;height:34px}
+#viewCtl .door{width:46px;height:46px;font-family:var(--latin);font-weight:700;font-size:18px;color:var(--line);display:none}
+#viewCtl.side.doors .door{display:flex}
+#viewCtl .ico-top{display:none}
+#viewCtl.side .ico-top{display:block}
+#viewCtl.side .ico-side{display:none}
+#viewCtl.nudge #viewBtn{animation:nudge .8s ease-in-out infinite}
+#paBtn{position:fixed;left:14px;bottom:calc(env(safe-area-inset-bottom) + 16px);width:60px;height:60px;border-radius:50%;
+  background:var(--sign);display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;font-size:24px;
+  box-shadow:0 2px 0 #d5d5d0,0 10px 22px rgba(30,32,36,.28);touch-action:manipulation;transition:opacity .2s,box-shadow .2s}
+#paBtn b{font-family:var(--latin);font-weight:700;font-size:14px;color:var(--line);margin-top:2px}
+#paBtn:active{transform:scale(.94)}
+#paBtn.empty{opacity:.45}
+#paBtn.on{box-shadow:0 0 0 4px rgba(241,90,34,.85),0 10px 22px rgba(30,32,36,.28)}
+@keyframes nudge{0%,100%{box-shadow:0 0 0 0 rgba(241,90,34,.9),0 10px 22px rgba(30,32,36,.28)}50%{box-shadow:0 0 0 9px rgba(241,90,34,0),0 10px 22px rgba(30,32,36,.28)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div id="hud" class="hidden">
+  <div class="mini-sign"><div class="jp" id="hJp">吉祥寺</div><div class="en" id="hEn">Kichijoji</div><div class="band"></div></div>
+  <div class="led" aria-live="polite">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="5" r="3"/><path d="M3 22v-8a5 5 0 0 1 10 0v8z"/><circle cx="17" cy="6" r="2.6"/><path d="M13.6 22v-7.5a4 4 0 0 1 7.4-2V22z"/></svg>
+    <span class="num" id="cNum">000</span>
+    <span class="load"><b id="cLoad">0%</b>LOAD</span>
+  </div>
+</div>
+<div id="tBar" class="hidden"><div id="tFill"></div></div>
+<div id="stress" class="hidden"><div id="sFill"></div></div>
+<div id="delayTag" class="hidden"></div>
+<div id="goals" class="hidden"><span class="gc" id="g0">降</span><span class="gc" id="g1">♿</span><span class="gc" id="g2">⏱</span></div>
+<div id="banner"><div class="b-main" id="bMain"></div><div class="b-sub" id="bSub"></div></div>
+<div id="pop">+1</div>
+<div id="drunkBar" class="hidden">🍺 酔っ払い！排除！ <small style="font-family:var(--latin);font-size:14px">DRUNK!</small></div>
+<div id="viewCtl" class="hidden">
+  <button id="doorPrev" class="ctl door" aria-label="Previous door">◀</button>
+  <button id="viewBtn" class="ctl" aria-label="Switch view">
+    <svg class="ico-side" viewBox="0 0 34 34" aria-hidden="true"><rect x="3" y="9" width="28" height="17" rx="3" fill="none" stroke="#1e2024" stroke-width="2.5"/><rect x="13" y="13" width="8" height="13" fill="#f15a22"/><path d="M3 21h10M21 21h10" stroke="#f15a22" stroke-width="2"/></svg>
+    <svg class="ico-top" viewBox="0 0 34 34" aria-hidden="true"><rect x="11" y="3" width="12" height="28" rx="2" fill="none" stroke="#1e2024" stroke-width="2.5"/><circle cx="17" cy="10" r="2.3" fill="#f15a22"/><circle cx="17" cy="17" r="2.3" fill="#f15a22"/><circle cx="17" cy="24" r="2.3" fill="#f15a22"/></svg>
+  </button>
+  <button id="doorNext" class="ctl door" aria-label="Next door">▶</button>
+</div>
+<button id="paBtn" class="hidden" aria-label="Announcement: move to the center">📢<b id="paCnt">×3</b></button>
+
+<div class="hint" id="hintSwipe" aria-hidden="true">
+  <svg viewBox="0 0 160 110">
+    <path d="M30 40 H130" stroke="#fff" stroke-width="4" stroke-dasharray="2 10" stroke-linecap="round" opacity=".8"/>
+    <g class="hand"><g transform="translate(66 30)">
+      <path d="M14 8a6 6 0 0 1 12 0v26l4-3a6 6 0 0 1 8 0l2 2-14 30H12L2 42a6 6 0 0 1 9-7l3 3z" fill="#fff" stroke="#1e2024" stroke-width="3" stroke-linejoin="round"/>
+    </g></g>
+  </svg>
+</div>
+<div class="hint" id="hintPush" aria-hidden="true">
+  <svg viewBox="0 0 160 110"><g class="arrow">
+    <path d="M80 6 L124 52 H98 V100 H62 V52 H36 Z" fill="#ffd34d" stroke="#1e2024" stroke-width="4" stroke-linejoin="round"/>
+  </g></svg>
+</div>
+
+<div id="title">
+  <div class="ekimei">
+    <div class="name">Tokyo Commute</div>
+    <div class="sub">日本の通勤</div>
+    <div class="band"><span>Heaven</span><span>Hell</span></div>
+  </div>
+  <button id="startBtn" aria-label="Start">
+    <svg viewBox="0 0 34 34" aria-hidden="true"><rect x="3" y="7" width="28" height="20" rx="4" fill="#fff" opacity=".95"/><rect x="7" y="12" width="9" height="7" rx="1.5" fill="#e8c35a"/><path d="M21 13h6M21 17h6M21 21h4" stroke="#1d7a44" stroke-width="2" stroke-linecap="round"/></svg>
+    START
+  </button>
+  <div class="bestline" id="bestLine"></div>
+</div>
+
+<div id="result" class="hidden">
+  <div class="pass">
+    <div class="head"><span>Commuter Pass</span><small>通勤定期</small></div>
+    <div class="body">
+      <div class="route">吉祥寺 ⇄ 四ツ谷<small>Kichijoji – Yotsuya</small></div>
+      <div class="score"><span class="n" id="rNum">0</span><span class="u">点<small>score</small></span></div>
+      <div class="meta"><span>Aboard <b id="rCount">0</b></span><span>Load <b id="rLoad">0%</b></span><span>Best <b id="rBest">0</b></span><span>Delay <b id="rDelay">0s</b></span></div>
+      <div class="bd" id="rBreak"></div>
+      <div class="badges hidden" id="rBadges"></div>
+      <div class="hanko" id="rHanko"><b id="rRankJp">満員</b><span id="rRankEn">Packed</span></div>
+      <div class="ontime hidden" id="rOnTime">定時運行<span>On time</span></div>
+    </div>
+    <div class="actions">
+      <button id="retryBtn" class="primary" aria-label="Play again"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/></svg></button>
+      <button id="homeBtn" aria-label="Title"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7"/><path d="M6 10v10h12V10"/></svg></button>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+'use strict';
+/* =====================================================================
+   DATA — game balance, route, appearance palettes (edit here to extend)
+   ===================================================================== */
+const CFG = {
+  car: {
+    length: 20, halfW: 1.475,
+    wallIn: 1.40, wallOut: 1.50,          // inner / outer face of side wall (z)
+    seatEdge: 0.76,                       // standing area limit in front of seats (|z|)
+    doorHalf: 0.65, doorXs: [-7.5, -2.5, 2.5, 7.5],
+    endX: 9.9, cutH: 2.08                 // inner end wall x, cutaway height
+  },
+  lineColor: '#f15a22',
+  capacity: 160,                          // nominal car capacity (100%)
+  person: { r: 0.235 },
+  phys: { substepHz: 120, damp: 0.955, k1: 60, k2: 1400, maxOverlap: 0.42,
+          doorPull: 0.45, boardDrive: 4.6, maxSpeed: 6.5 },
+  hand: { radius: 0.75, maxSpeed: 7.5, blend: 0.75, grabR: 0.9, follow: 10, grip: 0.7, tapR: 0.9, tapKick: 2.6,
+          guide: { pull: 18, assist: 5, range: 1.2 } },   // people entering from the platform stick to the finger: pull = follow gain, assist = sideways pull to the door center, range = m
+  cam: { zoomMin: 0.6, zoomMax: 3 },
+  alight: { speed: 1.8, drive: 6.5, slowSpeed: 0.35, slowDrive: 1.2, crowdLo: 0.08, crowdHi: 0.5,   // empty car: quick exit / packed: struggles (player helps)
+            exitZ: 2.2, walk: 1.3, leaveTime: 4, shoutEvery: 3.5, shoutLoad: 110, shoutPs: 0.25 },   // shout only when the car is crowded (load %) or they are squeezed   // shoutEvery: s between "おりまーす!" while still stuck inside
+  delay: { missed: 1.5, jam: 2, pushBack: 0.3, minBoard: 6, jamExtra: 1.2 },
+  pushBack: { hold: 2, cooldown: 3, radius: 0.9, kick: 1.8, globalGap: 0.9 },
+  special: { roomX: 0.9, roomZ0: 0.05, roomMax: 2, leftDelay: 1.5 },   // priority passengers need a clear doorway area
+  score: { perPerson: 10, special: 30, onTime: 50, delayPerSec: 5, comboPer: 5, star: 10, comfort: 60, token: 15,
+           alightOk: 20, alightMiss: 20,          // per passenger who got off (bonus) / missed their stop (penalty)
+           overCap: { pct: 200, per: 4 } },        // people beyond capacity×pct% are worth only `per` points each
+  combo: { window: 2.0 },                 // s: consecutive PERFECT push-ins within this keep the combo
+  stars: { delayMax: 1.0 },               // s: station delay allowed for the 3rd star
+  pa: { tokens: 3, dur: 3.5, drive: 3.0 },   // in-car announcement: limited uses per run, everyone shuffles toward the center
+  // final side-view push only when crowded: load% at the end of boarding, or people left on the platform
+  pushGate: { load: 120, queue: 6, warn: 0.85 },
+  rushWarn: { time: 6 },                  // s left in boarding: announce which door the last-minute rush will hit
+  chime: { at: 6.5 },                     // s left (boarding / push): play the departure chime before the doors close
+  // drunk passenger: appears sometimes, others keep away (avoidR), drag him out of an open door to remove
+  drunk: { chance: 0.35, fromStage: 1, rMul: 1.25, avoidR: 1.3, avoid: 9, wobble: 4.0, callEvery: 1.6, bonus: 50, penalty: 30 },
+  // door-standers: walk to the doorway and hold there. They only slow the flow (never a full block).
+  stubborn: { speed: 1.0, drive: 3.0, holdR: 0.3, releaseDist: 1.0, slow: 1.8, offsetX: 0.35, z: 1.0 },
+  push: { gain: 15, areaGain: 0.55, maxKick: 3.2,
+          powGain: 4, powDecay: 3, drive: 10,          // sustained shove while swiping (the line follows your finger)
+          maxActive: 3, nextZ: 2.6,                    // up to 3 people pushing at once, next one steps up early
+          perfectZ0: 1.3, perfectZ1: 1.8, perfectMul: 1.6, perfectMinKick: 1.0 },   // flick while at the door sill = PERFECT
+  expr: { th: [0.12, 0.30, 0.55] },       // calm / annoyed / squeezed / agony
+  timing: { doorAnim: 0.8, travel: 7.0, arrive: 3.5, depart: 2.8, camTween: 1.6 },   // travel: longer ride = time to rearrange for the next stop
+  travelDist: 95, inertiaScale: 0.08,
+  initialStanding: 12,
+  queueWalk: 3.0                          // m/s: platform people walk into line (never pop in)
+};
+
+const ROUTE = [
+  { en: 'Mitaka', jp: '三鷹' }, { en: 'Kichijoji', jp: '吉祥寺' }, { en: 'Nakano', jp: '中野' },
+  { en: 'Shinjuku', jp: '新宿' }, { en: 'Yotsuya', jp: '四ツ谷' }, { en: 'Ochanomizu', jp: '御茶ノ水' }
+];
+// Boarding stations (top view). perDoor = people queued at each door.
+// Every station: top view (smooth the crowd) -> side view (push through push.door)
+const STAGES = [
+  { route: 1, time: 13, perDoor: 10, spawnEvery: 0.6,  alight: 1, special: 0,   stubborn: 0, doorWeights: [1, 1, 1, 1],         push: { time: 9,  crowd: 10, door: 1 } },
+  { route: 2, time: 14, perDoor: 14, spawnEvery: 0.5,  alight: 1, special: 0.6, stubborn: 1, doorWeights: [0.6, 1.5, 1, 0.8],   push: { time: 10, crowd: 14, door: 2 } },
+  { route: 3, time: 16, perDoor: 20, spawnEvery: 0.42, alight: 2, special: 1,   stubborn: 2, doorWeights: [1.3, 0.7, 1.5, 0.8], push: { time: 12, crowd: 20, door: 1 } },
+  { route: 4, time: 14, perDoor: 16, spawnEvery: 0.42, alight: 1, special: 1.5, stubborn: 2, doorWeights: [0.8, 1.2, 0.7, 1.4], push: { time: 15, crowd: 28, door: 2 } }
+];
+// Pop-up quips on a successful shove (chosen by current load %)
+const PUSH_QUIPS = [
+  { min: 0,   t: ['+1', 'ギュッ', 'Squeeze!'] },
+  { min: 150, t: ['まだ入る', 'Still room!', 'ムギュッ'] },
+  { min: 200, t: ['物理法則とは', 'Physics?', '空気を抜いて'] },
+  { min: 240, t: ['人類の限界', 'Human Tetris', '息は駅で'] }
+];
+const EJECT_QUIP = '次の電車へ';
+// Random station events (rolled for every station at the start of a run, so the forecast matches the real queues).
+// perDoorMul: platform queue size multiplier / specialAdd: extra priority passengers / timeAdd: boarding seconds
+const EVENT_CHANCE = 0.5;
+const EVENTS = [
+  { jp: 'コンサート終演', en: 'Concert just ended', icon: '🎤', perDoorMul: 1.5 },
+  { jp: '花火大会',       en: 'Fireworks night',    icon: '🎆', perDoorMul: 1.4 },
+  { jp: '優先客が多い',   en: 'Many priority riders', icon: '🦮', specialAdd: 1 },
+  { jp: 'ダイヤ乱れ',     en: 'Schedule disruption', icon: '⏱', timeAdd: -3 },
+  { jp: 'ガラガラ',       en: 'Quiet station',      icon: '🍃', perDoorMul: 0.6 }
+];
+function rollEvent() { return Math.random() < EVENT_CHANCE ? EVENTS[Math.floor(Math.random() * EVENTS.length)] : null; }
+// Priority passengers (special: expected count per station in STAGES). r = collision radius incl. dog/chair/stroller.
+const SPECIALS = {
+  dog:        { jp: '盲導犬',     en: 'Guide dog',  icon: '🦮', pose: 'stand', r: 0.40, markY: 2.05 },
+  wheelchair: { jp: '車椅子',     en: 'Wheelchair', icon: '♿', pose: 'seat',  r: 0.42, markY: 1.6 },
+  stroller:   { jp: 'ベビーカー', en: 'Stroller',   icon: '👶', pose: 'stand', r: 0.42, markY: 2.05 }
+};
+const SPECIAL_QUIPS = { yield: 'お先にどうぞ', boarded: 'ありがとう！', left: '乗れず…' };
+const STUBBORN_QUIP = '奥へ詰めた！';
+const PUSHBACK_QUIPS = ['押すな！', 'Stop pushing!'];
+const QUEUE_LINES = [-0.95, -0.45, 0.45, 0.95];
+const FINAL_LINES = [-1.2, -0.62, 0, 0.62, 1.2];
+
+const RANKS = [
+  { min: 0,   en: 'Easy morning', jp: 'ゆったり' },
+  { min: 110, en: 'Rush hour',    jp: 'ラッシュ' },
+  { min: 150, en: 'Packed',       jp: '満員' },
+  { min: 190, en: 'Sardines',     jp: 'すし詰め' },
+  { min: 230, en: 'Legend',       jp: '伝説の押し屋' }
+];
+// Title badges shown on the commuter pass (ok(Game) => earned). Add more here.
+const BADGES = [
+  { jp: '神対応',      en: 'Gracious',      ok: g => g.specialTotal > 0 && g.specialBoarded >= g.specialTotal },
+  { jp: '鉄の定時',    en: 'Iron schedule', ok: g => g.delay <= 0 },
+  { jp: 'PERFECT職人', en: 'Perfect pusher', ok: g => g.maxCombo >= 5 },
+  { jp: '満点ダイヤ',  en: 'Full marks',    ok: g => g.stationStars.length === STAGES.length && g.stationStars.every(n => n === 3) }
+];
+
+const PALETTE = {
+  skin: ['#f3d2b3', '#eac39f', '#deae88', '#c9946f', '#a8724e', '#7a4e33'], skinW: [3, 4, 3, 2, 1, 1],
+  hair: ['#141010', '#1f1915', '#2e221a', '#4b3527', '#7a5a3c'], grey: ['#8d8d8d', '#c9c4bc'],
+  suit: ['#1d2533', '#232428', '#33373e', '#2a3142', '#45484f', '#1f2b28', '#3b3330'],
+  coat: ['#8a7a62', '#2f3540', '#5d4c3f', '#1f2328', '#7b6a5a', '#a39883'],
+  casual: ['#8a3b3b', '#cdbb9c', '#3b6683', '#6f7f43', '#e8e6e1', '#b8678e', '#d9b75a', '#5b5f8a', '#3c3c3c'],
+  bottom: ['#181b22', '#262c38', '#3f434b', '#5f5a50', '#20304d', '#5b4636'],
+  skirt: ['#2a2d36', '#6d6a7a', '#8c6b5a', '#1f3a4f', '#5a3d4f'],
+  tights: ['#2b2622', '#d8b89c', '#3a3330'],
+  shoe: ['#141414', '#2b1d16', '#3d2b20', '#e9e6e0'],
+  bag: ['#1a1a1a', '#3b2a20', '#5c4535', '#2d3a4f', '#7a6b55', '#9b2c2c'],
+  tie: ['#7a1f2b', '#1f3f7a', '#3b3b3b', '#6b5a1f', '#2f5d3a'],
+  shirt: ['#f4f4f2', '#dfe8f3', '#f3efe4']
+};
+const VARIANT_COUNT = 30;
+
+/* =====================================================================
+   UTIL
+   ===================================================================== */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeIO = t => t < .5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+const rand = Math.random;
+function evRand() { return Math.random(); }
+function lerpAngle(a, b, t) {
+  let d = ((b - a + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+  return a + d * t;
+}
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function shade(hex, amt) { const c = new THREE.Color(hex); c.offsetHSL(0, 0, amt); return '#' + c.getHexString(); }
+function distSeg(px, pz, ax, az, bx, bz) {
+  const vx = bx - ax, vz = bz - az, l2 = vx * vx + vz * vz;
+  const t = l2 > 1e-9 ? clamp(((px - ax) * vx + (pz - az) * vz) / l2, 0, 1) : 0;
+  const dx = px - (ax + vx * t), dz = pz - (az + vz * t);
+  return Math.sqrt(dx * dx + dz * dz);
+}
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+function M(x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) {
+  return new THREE.Matrix4().compose(V3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)), V3(sx, sy, sz));
+}
+
+/* =====================================================================
+   STORAGE — best score only
+   ===================================================================== */
+const Store = {
+  KEY: 'tokyoCommute.v1',
+  load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(this.KEY) || '{}');
+      const daily = d.daily && d.daily.date ? { date: d.daily.date | 0, best: d.daily.best | 0 } : { date: 0, best: 0 };
+      return { best: d.best | 0, bestLoad: d.bestLoad | 0, bestScore: d.bestScore | 0, bestStars: d.bestStars | 0, daily };
+    } catch (e) { return { best: 0, bestLoad: 0, bestScore: 0, bestStars: 0, daily: { date: 0, best: 0 } }; }
+  },
+  save(d) { try { localStorage.setItem(this.KEY, JSON.stringify(d)); } catch (e) { /* storage unavailable: keep playing */ } }
+};
+
+/* =====================================================================
+   SOUND — synthesized SFX (WebAudio) + spoken announcements (speechSynthesis)
+   Game logic only calls Sound.init / playSfx / announce / setTrainSpeed / pause / resume.
+   ===================================================================== */
+const ANNOUNCE = {
+  doorsClosing: [['ドアが閉まります。ご注意ください。', 'ja-JP'], ['Doors closing. Please stand clear.', 'en-US']],
+  noRushing: [['駆け込み乗車はおやめください。', 'ja-JP'], ['Please do not rush onto the train.', 'en-US']],
+  moveIn: [['車内中ほどまでお詰めください。', 'ja-JP'], ['Please move to the center of the car.', 'en-US']]
+};
+// What alighting passengers shout (one Japanese + one English line each time). Add lines here.
+const ALIGHT_SHOUTS = {
+  jp: ['おりまーす！', 'すみません、降りまーす！', '降ります、降りまーす！'],
+  en: ['Getting off!', 'Excuse me, getting off!', 'My stop! Coming through!']
+};
+// Squeezed passengers (Japanese / English, male 'm' / female 'f').
+// tier: 0 = mild complaint, 1 = groan, 2 = scream (used as the car gets more packed). Add lines here.
+const CROWD_VOICES = [
+  ['ちょっと！', 'ja-JP', 'f', 0], ['押すな！', 'ja-JP', 'm', 0], ['痛い！', 'ja-JP', 'f', 0], ['足踏んでる！', 'ja-JP', 'm', 0],
+  ['Hey!', 'en-US', 'm', 0], ["Don't push!", 'en-US', 'f', 0], ['My foot!', 'en-US', 'm', 0], ['Excuse me!', 'en-US', 'f', 0],
+  ['うぅ…苦しい…', 'ja-JP', 'm', 1], ['むぎゅう〜', 'ja-JP', 'f', 1], ['ぐぇっ', 'ja-JP', 'm', 1], ['お弁当が…', 'ja-JP', 'f', 1], ['メガネが…', 'ja-JP', 'm', 1],
+  ['Ugh...', 'en-US', 'm', 1], ['Oof!', 'en-US', 'f', 1], ["Can't breathe!", 'en-US', 'f', 1], ['My coffee!', 'en-US', 'm', 1],
+  ['ぎゃああ！', 'ja-JP', 'f', 2], ['潰れるぅ〜！', 'ja-JP', 'm', 2], ['無理無理無理！', 'ja-JP', 'f', 2], ['中身出ちゃう！', 'ja-JP', 'm', 2], ['人間やめそう！', 'ja-JP', 'm', 2],
+  ['AAAAH!', 'en-US', 'f', 2], ["I'm a pancake!", 'en-US', 'm', 2], ['Mommy!', 'en-US', 'm', 2], ['This is not legal!', 'en-US', 'f', 2]
+];
+const Sound = {
+  ctx: null, master: null, noiseBuf: null, motor: null, clackT: .3, crowd: null, crowdLevel: 0, babbleT: 0, painT: 2, groanT: 1, inited: false,
+  init() {
+    this.inited = true;
+    if (this.ctx) { this.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        this.ctx = new AC();
+        this.master = this.ctx.createGain(); this.master.gain.value = .6; this.master.connect(this.ctx.destination);
+        const len = Math.floor(this.ctx.sampleRate * 1.5);
+        this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const d = this.noiseBuf.getChannelData(0); for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+        this._buildMotor();
+        this._buildCrowd();
+        if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      }
+    } catch (e) { this.ctx = null; }
+    try { if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; window.speechSynthesis.speak(u); } } catch (e) { /* no speech */ }
+  },
+  _buildMotor() {
+    const c = this.ctx, o1 = c.createOscillator(), o2 = c.createOscillator(), f = c.createBiquadFilter(), g = c.createGain();
+    o1.type = 'sawtooth'; o2.type = 'square'; o1.frequency.value = 90; o2.frequency.value = 135;
+    f.type = 'lowpass'; f.frequency.value = 1600; g.gain.value = 0;
+    o1.connect(f); o2.connect(f); f.connect(g); g.connect(this.master); o1.start(); o2.start();
+    this.motor = { o1, o2, g };
+  },
+  // Platform murmur: looping band-limited noise bed + random vowel-like voices on top.
+  _buildCrowd() {
+    const c = this.ctx, src = c.createBufferSource(), f1 = c.createBiquadFilter(), f2 = c.createBiquadFilter(), g = c.createGain();
+    src.buffer = this.noiseBuf; src.loop = true;
+    f1.type = 'bandpass'; f1.frequency.value = 650; f1.Q.value = .9;
+    f2.type = 'lowpass'; f2.frequency.value = 2400; g.gain.value = 0;
+    src.connect(f1); f1.connect(f2); f2.connect(g); g.connect(this.master); src.start();
+    this.crowd = { g, f1 };
+  },
+  setCrowd(level, dt) {
+    if (!this.ctx || !this.crowd || this.ctx.state !== 'running') return;
+    const L = clamp(level, 0, 1), now = this.ctx.currentTime;
+    this.crowdLevel = L;
+    this.crowd.g.gain.setTargetAtTime(L * .16 * (.75 + Math.random() * .5), now, .12);
+    this.crowd.f1.frequency.setTargetAtTime(550 + Math.random() * 300, now, .2);
+    if (L > .02) {
+      this.babbleT -= dt * (2 + L * 14);
+      if (this.babbleT <= 0) { this.babbleT = .5 + Math.random(); this.playSfx('voice'); }
+    }
+  },
+  // Squeezed car: overlapping synthesized groans/screams (male & female) + spoken JP/EN lines.
+  // Speech never interrupts announcements. Game side still only calls setPain(level, dt).
+  setPain(level, dt) {
+    if (!this.inited || level <= .05 || document.hidden) return;
+    if (this.ctx && this.ctx.state === 'running') {
+      this.groanT -= dt * (.4 + level * 3.5);
+      if (this.groanT <= 0) { this.groanT = .35 + Math.random() * .9; try { this._groan(level); } catch (e) { /* ignore audio errors */ } }
+    }
+    if (!('speechSynthesis' in window)) return;
+    this.painT -= dt * (.15 + level * .9);
+    if (this.painT > 0) return;
+    this.painT = 1 + Math.random() * 1.5;
+    try {
+      const ss = window.speechSynthesis;
+      if (ss.speaking || ss.pending) return;
+      const tier = level > .55 ? 2 : level > .25 ? 1 : 0;
+      const pool = CROWD_VOICES.filter(v => v[3] <= tier && v[3] >= tier - 1);
+      const [text, lang, sex] = pool[Math.floor(Math.random() * pool.length)];
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang;
+      u.volume = Math.min(1, .2 + level * .25 + (tier === 2 ? .1 : 0));
+      u.rate = (tier === 2 ? 1.25 : 1.05) + Math.random() * .3;
+      u.pitch = sex === 'f' ? 1.35 + Math.random() * .55 : .45 + Math.random() * .35;   // pitch keeps the gender readable even with one system voice
+      const voice = this._voice(lang, sex);
+      if (voice) u.voice = voice;
+      ss.speak(u);
+    } catch (e) { /* speech unavailable: stay silent */ }
+  },
+  // A single loud line from one passenger (queued, never cancels announcements).
+  shout(text, lang, sex) {
+    if (!this.inited || document.hidden || !('speechSynthesis' in window)) return;
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = lang; u.volume = .85; u.rate = 1.2 + Math.random() * .15;
+      u.pitch = sex === 'f' ? 1.4 + Math.random() * .4 : .6 + Math.random() * .3;
+      const v = this._voice(lang, sex); if (v) u.voice = v;
+      window.speechSynthesis.speak(u);
+    } catch (e) { /* speech unavailable: stay silent */ }
+  },
+  // Pick a system voice for the language, preferring one whose name suggests the wanted gender.
+  _voice(lang, sex) {
+    const voices = window.speechSynthesis.getVoices() || [], norm = v => (v.lang || '').replace('_', '-');
+    const L = voices.filter(v => norm(v) === lang || norm(v).startsWith(lang.slice(0, 2)));
+    const F = /female|woman|kyoko|o-ren|haruka|ayumi|nanami|mizuki|sayaka|samantha|victoria|karen|moira|tessa|zira|susan|allison|ava|serena|fiona/i;
+    const MA = /\bmale\b|otoya|hattori|ichiro|keita|daniel|alex|fred|tom|aaron|arthur|david|mark|guy|rishi/i;
+    return L.find(v => sex === 'f' ? F.test(v.name) : (MA.test(v.name) && !/female/i.test(v.name))) || L[0] || null;
+  },
+  // One synthesized vocal: "uuh/ooh" groan, or a rising "aah!" scream when the car is really packed.
+  _groan(level) {
+    const c = this.ctx, t = c.currentTime, female = Math.random() < .45, scream = level > .55 && Math.random() < .35;
+    const base = (female ? 200 + Math.random() * 80 : 95 + Math.random() * 45) * (scream ? 1.7 : 1);
+    const dur = scream ? .5 + Math.random() * .4 : .35 + Math.random() * .5;
+    const o = c.createOscillator(), lfo = c.createOscillator(), lg = c.createGain();
+    const f1 = c.createBiquadFilter(), f2 = c.createBiquadFilter(), g = c.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(base, t);
+    if (scream) { o.frequency.linearRampToValueAtTime(base * 1.35, t + dur * .3); o.frequency.exponentialRampToValueAtTime(base * .7, t + dur); }
+    else o.frequency.exponentialRampToValueAtTime(base * .75, t + dur);
+    lfo.frequency.value = 5 + Math.random() * 4; lg.gain.value = base * (scream ? .06 : .03);
+    lfo.connect(lg); lg.connect(o.frequency);
+    const V = scream ? [800, 1250] : (Math.random() < .5 ? [330, 850] : [450, 1000]);   // vowel formants: "a" / "u" / "o"
+    f1.type = f2.type = 'bandpass'; f1.frequency.value = V[0]; f2.frequency.value = V[1]; f1.Q.value = f2.Q.value = 6;
+    o.connect(f1); o.connect(f2); f1.connect(g); f2.connect(g); g.connect(this.master);
+    const vol = (scream ? .5 : .3) * (.6 + level * .6);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + .05);
+    g.gain.setValueAtTime(vol, t + dur * .6); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.start(t); lfo.start(t); o.stop(t + dur + .05); lfo.stop(t + dur + .05);
+  },
+  setTrainSpeed(v, dt) {
+    if (!this.ctx || !this.motor || this.ctx.state !== 'running') return;
+    const s = clamp(v / 60, 0, 1), now = this.ctx.currentTime, f = 90 + s * 620;
+    this.motor.o1.frequency.setTargetAtTime(f, now, .08);
+    this.motor.o2.frequency.setTargetAtTime(f * 1.5, now, .08);
+    this.motor.g.gain.setTargetAtTime(v > .3 ? .035 + s * .05 : 0, now, .15);
+    if (v > 1.5) { this.clackT -= dt * v / 20; if (this.clackT <= 0) { this.clackT = 1; this.playSfx('clack'); } }
+    else this.clackT = .3;
+  },
+  playSfx(id) {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    const fn = this.SFX[id]; if (!fn) return;
+    try { fn.call(this, this.ctx.currentTime); } catch (e) { /* ignore audio errors */ }
+  },
+  _tone(freq, t, dur, type = 'sine', vol = .2, freq2) {
+    const c = this.ctx, o = c.createOscillator(), g = c.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t); if (freq2) o.frequency.exponentialRampToValueAtTime(freq2, t + dur);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + .05);
+  },
+  _noise(t, dur, type, freq, vol, q = 1) {
+    const c = this.ctx, s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+    s.buffer = this.noiseBuf; f.type = type; f.frequency.value = freq; f.Q.value = q;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(this.master); s.start(t, Math.random() * .5); s.stop(t + dur + .05);
+  },
+  // Glockenspiel / vibraphone-like bell: sine partials with a fast attack and natural decay.
+  _bell(freq, t, dur, vol) {
+    const c = this.ctx, g = c.createGain();
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + .006); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    g.connect(this.master);
+    for (const [mul, a] of [[1, 1], [2, .35], [3.01, .12], [4.2, .06]]) {
+      const o = c.createOscillator(), og = c.createGain();
+      o.type = 'sine'; o.frequency.value = freq * mul; og.gain.value = a;
+      o.connect(og); og.connect(g); o.start(t); o.stop(t + dur + .05);
+    }
+  },
+  SFX: {
+    doorOpen(t) {
+      this._noise(t, .7, 'bandpass', 2200, .35, .7);
+      this._noise(t + .05, .5, 'lowpass', 400, .25);
+      this._tone(110, t + .72, .18, 'sine', .25, 70);
+    },
+    doorClose(t) {
+      this._tone(1047, t, .45, 'sine', .16);
+      this._tone(831, t + .32, .7, 'sine', .16);
+      this._noise(t + .3, .6, 'bandpass', 1800, .25, .8);
+      this._tone(90, t + .78, .22, 'triangle', .4, 55);
+      this._noise(t + .78, .15, 'lowpass', 300, .35);
+    },
+    clack(t) {
+      for (const dt of [0, .13]) { this._noise(t + dt, .09, 'lowpass', 500, .45); this._tone(70, t + dt, .08, 'sine', .22, 50); }
+    },
+    alert(t) {
+      this._tone(988, t, .14, 'square', .12); this._tone(1319, t + .17, .22, 'square', .12);
+    },
+    horn(t) {
+      this._tone(349, t, .55, 'sawtooth', .05); this._tone(440, t, .55, 'sawtooth', .05);
+    },
+    // Original short departure melody (D major, ~2.7 s): rise, answer, settle on the tonic with a soft chord.
+    chime(t) {
+      const beat = .17, f = m => 440 * Math.pow(2, (m - 69) / 12);
+      const N = [[74, 1], [78, 1], [81, 1], [86, 2, [62, 69]],
+                 [83, 1], [81, 1], [78, 1], [81, 2, [67, 71]],
+                 [79, 1], [76, 1], [78, 1], [73, 1], [74, 4, [50, 62, 66, 69]]];
+      let tt = t;
+      for (const [m, b, chord] of N) {
+        this._bell(f(m), tt, Math.max(.55, b * beat * 2.4), .15);
+        if (chord) for (const cm of chord) this._bell(f(cm), tt, b * beat * 3, .045);
+        tt += b * beat;
+      }
+    },
+    // Platform door buzzer "purururu": metallic bell tone chopped by a fast square-wave tremolo (~24 Hz), ~2.4 s.
+    buzzer(t) {
+      const c = this.ctx, dur = 2.4, vol = .22;
+      const out = c.createGain(), trem = c.createGain(), lfo = c.createOscillator(), depth = c.createGain(), bp = c.createBiquadFilter();
+      out.gain.setValueAtTime(0, t); out.gain.linearRampToValueAtTime(vol, t + .03);
+      out.gain.setValueAtTime(vol, t + dur - .08); out.gain.linearRampToValueAtTime(0, t + dur);
+      trem.gain.value = .5; depth.gain.value = .5;                       // gain swings 0..1 at the striker rate
+      lfo.type = 'square'; lfo.frequency.value = 23 + Math.random() * 3;
+      lfo.connect(depth); depth.connect(trem.gain);
+      bp.type = 'bandpass'; bp.frequency.value = 1500; bp.Q.value = .8;
+      for (const [fr, a, ty] of [[880, .5, 'square'], [1320, .3, 'triangle'], [2093, .12, 'sine']]) {
+        const o = c.createOscillator(), og = c.createGain();
+        o.type = ty; o.frequency.value = fr; og.gain.value = a;
+        o.connect(og); og.connect(trem); o.start(t); o.stop(t + dur + .05);
+      }
+      trem.connect(bp); bp.connect(out); out.connect(this.master);
+      lfo.start(t); lfo.stop(t + dur + .05);
+    },
+    voice(t) {
+      const c = this.ctx, L = this.crowdLevel, n = 1 + Math.floor(Math.random() * 3), base = 110 + Math.random() * 170;
+      let tt = t;
+      for (let i = 0; i < n; i++) {
+        const dur = .07 + Math.random() * .16, o = c.createOscillator(), f = c.createBiquadFilter(), g = c.createGain();
+        const p = base * (.9 + Math.random() * .3), vol = .012 + .03 * L;
+        o.type = 'sawtooth'; o.frequency.setValueAtTime(p, tt); o.frequency.linearRampToValueAtTime(p * (.85 + Math.random() * .35), tt + dur);
+        f.type = 'bandpass'; f.frequency.value = 450 + Math.random() * 1100; f.Q.value = 5;
+        g.gain.setValueAtTime(0, tt); g.gain.linearRampToValueAtTime(vol, tt + .02); g.gain.exponentialRampToValueAtTime(.0001, tt + dur);
+        o.connect(f); f.connect(g); g.connect(this.master); o.start(tt); o.stop(tt + dur + .05);
+        tt += dur + .02 + Math.random() * .05;
+      }
+    }
+  },
+  announce(lines) {
+    if (!('speechSynthesis' in window)) return;
+    try {
+      const ss = window.speechSynthesis; ss.cancel();
+      const voices = ss.getVoices() || [];
+      for (const [text, lang] of lines) {
+        const u = new SpeechSynthesisUtterance(text); u.lang = lang; u.rate = 1.05; u.volume = .9;
+        const norm = v => (v.lang || '').replace('_', '-');
+        const voice = voices.find(v => norm(v) === lang) || voices.find(v => norm(v).startsWith(lang.slice(0, 2)));
+        if (voice) u.voice = voice;
+        ss.speak(u);
+      }
+    } catch (e) { /* speech unavailable: banner still shows */ }
+  },
+  pause() {
+    if (this.ctx && this.ctx.state === 'running') this.ctx.suspend().catch(() => {});
+    try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+  },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); }
+};
+
+/* =====================================================================
+   GEOMETRY — merge helper (one draw call per person / per car)
+   ===================================================================== */
+const ATLAS_CELL = 1 / 8, ATLAS_INSET = 2 / 1024;
+const WHITE_UV = [7.5 * ATLAS_CELL, 1 - 7.5 * ATLAS_CELL];
+function faceRect(expr, acc) {
+  const c = expr * 4 + acc, cx = c % 8, cy = Math.floor(c / 8);
+  return [cx * ATLAS_CELL + ATLAS_INSET, 1 - (cy + 1) * ATLAS_CELL + ATLAS_INSET, ATLAS_CELL - 2 * ATLAS_INSET, ATLAS_CELL - 2 * ATLAS_INSET];
+}
+// parts: [{geo, mat, color, face:[u0,v0,us,vs]|undefined}]
+function mergeParts(parts, withUV) {
+  const prep = []; let total = 0;
+  for (const p of parts) {
+    const g = p.geo.index ? p.geo.toNonIndexed() : p.geo;
+    if (p.mat) g.applyMatrix4(p.mat);
+    prep.push([g, p]); total += g.attributes.position.count;
+  }
+  const pos = new Float32Array(total * 3), nor = new Float32Array(total * 3), col = new Float32Array(total * 3);
+  const uv = withUV ? new Float32Array(total * 2) : null;
+  let o = 0; const c = new THREE.Color();
+  for (const [g, p] of prep) {
+    const n = g.attributes.position.count;
+    pos.set(g.attributes.position.array, o * 3); nor.set(g.attributes.normal.array, o * 3);
+    c.set(p.color);
+    for (let i = 0; i < n; i++) { col[(o + i) * 3] = c.r; col[(o + i) * 3 + 1] = c.g; col[(o + i) * 3 + 2] = c.b; }
+    if (uv) {
+      if (p.face) { const s = g.attributes.uv.array, [u0, v0, us, vs] = p.face; for (let i = 0; i < n; i++) { uv[(o + i) * 2] = u0 + s[i * 2] * us; uv[(o + i) * 2 + 1] = v0 + s[i * 2 + 1] * vs; } }
+      else for (let i = 0; i < n; i++) { uv[(o + i) * 2] = WHITE_UV[0]; uv[(o + i) * 2 + 1] = WHITE_UV[1]; }
+    }
+    o += n; g.dispose(); if (g !== p.geo) p.geo.dispose();
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  if (uv) geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.computeBoundingSphere();
+  return geo;
+}
+function partsBuilder() {
+  const P = [];
+  return {
+    P,
+    add(geo, mat, color, face) { P.push({ geo, mat, color, face }); },
+    box(w, h, d, x, y, z, color, rx = 0, ry = 0, rz = 0) { P.push({ geo: new THREE.BoxGeometry(w, h, d), mat: M(x, y, z, rx, ry, rz), color }); },
+    cylX(len, r, x, y, z, color, seg = 8) { P.push({ geo: new THREE.CylinderGeometry(r, r, len, seg), mat: M(x, y, z, 0, 0, Math.PI / 2), color }); },
+    cylY(h, r, x, y, z, color, seg = 10) { P.push({ geo: new THREE.CylinderGeometry(r, r, h, seg), mat: M(x, y, z), color }); }
+  };
+}
+
+/* =====================================================================
+   FACE ATLAS — 4 expressions × 4 accessories (glasses / mask), drawn once
+   ===================================================================== */
+function drawFace(g, e, acc) {
+  const glasses = acc & 1, mask = acc & 2, ink = '#211a17';
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  if (e >= 2) {                                   // flushed cheeks
+    g.fillStyle = e === 3 ? 'rgba(225,60,60,.42)' : 'rgba(225,105,105,.28)';
+    for (const x of [33, 95]) { g.beginPath(); g.ellipse(x, 68, 11, 6, 0, 0, Math.PI * 2); g.fill(); }
+  }
+  if (e === 3) {                                  // manga gloom lines
+    g.strokeStyle = 'rgba(70,95,200,.55)'; g.lineWidth = 2.5;
+    for (let i = 0; i < 6; i++) { const x = 40 + i * 9.6; g.beginPath(); g.moveTo(x, 4); g.lineTo(x, 22); g.stroke(); }
+  }
+  // brows: [innerY, outerY]
+  const brow = [[36, 34], [41, 30], [29, 37], [27, 39]][e];
+  g.strokeStyle = '#2a211c'; g.lineWidth = e === 3 ? 5 : 4.5;
+  for (const s of [-1, 1]) {
+    g.beginPath(); g.moveTo(64 + s * 10, brow[0]);
+    g.quadraticCurveTo(64 + s * 20, Math.min(brow[0], brow[1]) - 3, 64 + s * 29, brow[1]); g.stroke();
+  }
+  // eyes
+  g.fillStyle = ink; g.strokeStyle = ink;
+  for (const s of [-1, 1]) {
+    const cx = 64 + s * 19;
+    if (e === 0) {
+      g.beginPath(); g.ellipse(cx, 50, 5, 6.5, 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#fff'; g.beginPath(); g.arc(cx + 1.6, 47.6, 1.7, 0, Math.PI * 2); g.fill(); g.fillStyle = ink;
+    } else if (e === 1) {
+      g.beginPath(); g.ellipse(cx, 49, 5.5, 6, 0, 0, Math.PI); g.fill();
+      g.lineWidth = 3.5; g.beginPath(); g.moveTo(cx - 8, 48.5); g.lineTo(cx + 8, 48.5); g.stroke();
+    } else if (e === 2) {
+      g.lineWidth = 4; g.beginPath(); g.arc(cx, 56, 7.5, Math.PI * 1.15, Math.PI * 1.85); g.stroke();
+      g.lineWidth = 2; g.beginPath(); g.moveTo(cx + s * 10, 46); g.lineTo(cx + s * 13, 43); g.stroke();
+    } else {
+      g.lineWidth = 4.5; g.beginPath(); g.moveTo(cx - s * 6, 43); g.lineTo(cx + s * 5, 50); g.lineTo(cx - s * 6, 57); g.stroke();
+    }
+  }
+  // mouth
+  if (!mask) {
+    g.strokeStyle = '#7a3b33';
+    if (e === 0) { g.lineWidth = 3; g.beginPath(); g.moveTo(56, 89); g.quadraticCurveTo(64, 93, 72, 89); g.stroke(); }
+    else if (e === 1) { g.lineWidth = 3.5; g.beginPath(); g.moveTo(54, 94); g.quadraticCurveTo(64, 87, 74, 94); g.stroke(); }
+    else if (e === 2) {
+      roundRect(g, 49, 84, 30, 13, 5); g.fillStyle = '#fff'; g.fill(); g.lineWidth = 2.5; g.strokeStyle = ink; g.stroke();
+      g.lineWidth = 1.5; g.beginPath(); g.moveTo(51, 90.5); g.lineTo(77, 90.5);
+      for (const x of [56.5, 64, 71.5]) { g.moveTo(x, 85); g.lineTo(x, 96); } g.stroke();
+    } else {
+      g.fillStyle = '#5a1f1f'; g.beginPath(); g.ellipse(64, 93, 12, 10, 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#fff'; g.fillRect(56, 84.5, 16, 4);
+      g.fillStyle = '#c45a5a'; g.beginPath(); g.ellipse(64, 99, 6, 3, 0, 0, Math.PI * 2); g.fill();
+    }
+  } else {
+    g.strokeStyle = '#e3e5e9'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(34, 78); g.lineTo(2, 60); g.moveTo(94, 78); g.lineTo(126, 60); g.stroke();
+    roundRect(g, 31, 71, 66, 38, 11); g.fillStyle = '#f5f6f8'; g.fill(); g.strokeStyle = '#c9ccd2'; g.lineWidth = 1.5; g.stroke();
+    g.strokeStyle = '#d2d6dc'; g.lineWidth = 1.5; g.beginPath();
+    for (const y of [83, 91, 99]) { g.moveTo(36, y); g.quadraticCurveTo(64, y + (e >= 2 ? 4 : 1), 92, y); } g.stroke();
+  }
+  if (glasses) {
+    g.strokeStyle = '#25272b'; g.lineWidth = 3;
+    for (const cx of [45, 83]) { roundRect(g, cx - 12, 41, 24, 17, 5); g.stroke(); }
+    g.beginPath(); g.moveTo(57, 48); g.lineTo(71, 48); g.moveTo(33, 47); g.lineTo(6, 45); g.moveTo(95, 47); g.lineTo(122, 45); g.stroke();
+  }
+  const drop = (x, y, s) => {
+    g.beginPath(); g.moveTo(x, y - s * 1.5); g.quadraticCurveTo(x + s * 1.1, y, x, y + s); g.quadraticCurveTo(x - s * 1.1, y, x, y - s * 1.5);
+    g.fillStyle = '#9ad6ff'; g.fill(); g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.stroke();
+  };
+  if (e >= 2) drop(104, 32, 6);
+  if (e === 3) { drop(22, 38, 5); drop(111, 60, 5); }
+}
+function buildFaceAtlas() {
+  const S = 128, cv = document.createElement('canvas'); cv.width = cv.height = S * 8;
+  const g = cv.getContext('2d');
+  for (let e = 0; e < 4; e++) for (let a = 0; a < 4; a++) {
+    const c = e * 4 + a; g.save(); g.translate((c % 8) * S, Math.floor(c / 8) * S); drawFace(g, e, a); g.restore();
+  }
+  g.fillStyle = '#fff'; g.fillRect(7 * S, 7 * S, S, S);
+  const t = new THREE.CanvasTexture(cv);
+  t.generateMipmaps = false; t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter;
+  return t;
+}
+
+/* =====================================================================
+   PEOPLE — appearance variants, geometry cache, mesh factory
+   ===================================================================== */
+function makeAppearance(rng) {
+  const pick = a => a[Math.floor(rng() * a.length)];
+  const wpick = (a, w) => { const s = w.reduce((x, y) => x + y, 0); let r = rng() * s; for (let i = 0; i < a.length; i++) { r -= w[i]; if (r <= 0) return a[i]; } return a[0]; };
+  const female = rng() < 0.42;
+  const topStyle = female ? pick(['suit', 'casual', 'coat', 'suit']) : pick(['suit', 'suit', 'suit', 'casual', 'coat']);
+  const top = topStyle === 'suit' ? pick(PALETTE.suit) : topStyle === 'coat' ? pick(PALETTE.coat) : pick(PALETTE.casual);
+  const legStyle = female && rng() < 0.55 ? 'skirt' : 'pants';
+  const old = !female && rng() < 0.18;
+  const bag = female ? pick(['shoulder', 'shoulder', 'backpack', 'none']) : pick(['case', 'backpack', 'backpack', 'shoulder', 'none']);
+  return {
+    female, topStyle, top, legStyle, bag,
+    skin: wpick(PALETTE.skin, PALETTE.skinW),
+    hair: old ? pick(PALETTE.grey) : pick(PALETTE.hair),
+    hairStyle: female ? pick(['long', 'bob', 'bun', 'long']) : (old && rng() < 0.6 ? 'thin' : 'short'),
+    bottom: topStyle === 'suit' && !female ? shade(top, -0.02) : (legStyle === 'skirt' ? pick(PALETTE.skirt) : pick(PALETTE.bottom)),
+    tights: pick(PALETTE.tights), shoe: pick(PALETTE.shoe), bagColor: pick(PALETTE.bag),
+    tie: pick(PALETTE.tie), shirt: pick(PALETTE.shirt), inner: pick(PALETTE.casual),
+    acc: (rng() < 0.25 ? 1 : 0) | (rng() < 0.45 ? 2 : 0),
+    height: female ? 0.93 + rng() * 0.06 : 0.99 + rng() * 0.08,
+    width: female ? 0.93 + rng() * 0.06 : 1.0 + rng() * 0.08,
+    armUp: rng() < 0.32
+  };
+}
+const _UP = V3(0, 1, 0);
+function buildPersonGeometry(ap, pose, expr) {
+  const B = partsBuilder(), add = B.add.bind(B);
+  const limb = (a, b, r1, r2, color, seg = 9) => {
+    const d = new THREE.Vector3().subVectors(b, a), len = d.length();
+    const q = new THREE.Quaternion().setFromUnitVectors(_UP, d.normalize());
+    add(new THREE.CylinderGeometry(r2, r1, len, seg, 1), new THREE.Matrix4().compose(a.clone().add(b).multiplyScalar(.5), q, V3(1, 1, 1)), color);
+  };
+  const sph = (r, w = 10, h = 8) => new THREE.SphereGeometry(r, w, h);
+  const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+  const cyl = (rt, rb, h, s = 14) => new THREE.CylinderGeometry(rt, rb, h, s, 1);
+  const seated = pose === 'seat', yo = seated ? -0.42 : 0, skirt = ap.legStyle === 'skirt';
+  const PI = Math.PI;
+
+  // ---- legs & feet
+  for (const s of [-1, 1]) {
+    if (!seated) {
+      if (skirt) limb(V3(s * .075, .5, 0), V3(s * .08, .08, .01), .052, .044, ap.tights);
+      else limb(V3(s * .09, .86, 0), V3(s * .093, .09, .01), .074, .06, ap.bottom, 10);
+      add(box(.1, .075, .25), M(s * .093, .04, .045), ap.shoe);
+      add(sph(.05, 8, 6), M(s * .093, .06, .15, 0, 0, 0, 1, .7, 1), ap.shoe);
+    } else {
+      limb(V3(s * .09, .47, -.03), V3(s * .1, .47, .36), .078, .07, skirt ? ap.bottom : ap.bottom);
+      add(sph(.07, 8, 6), M(s * .1, .47, .37), skirt ? ap.tights : ap.bottom);
+      limb(V3(s * .1, .46, .38), V3(s * .1, .09, .42), .062, .052, skirt ? ap.tights : ap.bottom);
+      add(box(.1, .075, .25), M(s * .1, .04, .47), ap.shoe);
+    }
+  }
+  if (!seated && skirt) add(cyl(.165, .215, .42, 16), M(0, .67, 0, 0, 0, 0, 1, 1, .78), ap.bottom);
+  if (!seated && ap.topStyle === 'coat') add(cyl(.2, .235, .44, 16), M(0, .67, 0, 0, 0, 0, 1, 1, .74), ap.top);
+  if (seated && ap.topStyle === 'coat') add(box(.36, .03, .3), M(0, .52, .17), ap.top);
+
+  // ---- hips & torso
+  add(cyl(.17, .17, .14), M(0, .88 + yo, 0, 0, 0, 0, 1, 1, .72), ap.bottom);
+  add(cyl(.205, .168, .5, 16), M(0, 1.16 + yo, 0, 0, 0, 0, 1, 1, .64), ap.top);
+  if (ap.topStyle === 'suit') {
+    add(box(.11, .2, .02), M(0, 1.31 + yo, .118, -.12), ap.shirt);
+    if (!ap.female) add(box(.038, .24, .012), M(0, 1.25 + yo, .128, -.1), ap.tie);
+    for (const s of [-1, 1]) add(box(.026, .22, .012), M(s * .057, 1.3 + yo, .124, -.1, 0, s * .35), shade(ap.top, -.08));
+    add(box(.02, .02, .01), M(0, 1.05 + yo, .132), '#111');
+  } else if (ap.topStyle === 'coat') {
+    add(box(.02, .5, .012), M(0, 1.12 + yo, .13), shade(ap.top, -.18));
+    add(cyl(.095, .115, .07, 12), M(0, 1.43 + yo, 0, 0, 0, 0, 1, 1, .82), shade(ap.top, -.05));
+  } else {
+    add(box(.12, .05, .02), M(0, 1.38 + yo, .11), ap.inner);
+  }
+  for (const s of [-1, 1]) add(sph(.08, 10, 8), M(s * .195, 1.37 + yo, 0, 0, 0, 0, 1, .9, .85), ap.top);
+
+  // ---- arms
+  const hand = (x, y, z) => add(sph(.042, 8, 6), M(x, y, z, 0, 0, 0, .8, 1.1, .9), ap.skin);
+  if (!seated) {
+    limb(V3(-.215, 1.37, 0), V3(-.245, 1.08, 0), .052, .046, ap.top);
+    limb(V3(-.245, 1.08, 0), V3(-.24, .84, .04), .046, .04, ap.top);
+    hand(-.24, .8, .05);
+    if (ap.armUp) {
+      limb(V3(.215, 1.39, 0), V3(.28, 1.6, .03), .052, .046, ap.top);
+      limb(V3(.28, 1.6, .03), V3(.21, 1.82, .07), .046, .04, ap.top);
+      hand(.21, 1.86, .075);
+    } else {
+      limb(V3(.215, 1.37, 0), V3(.245, 1.08, 0), .052, .046, ap.top);
+      limb(V3(.245, 1.08, 0), V3(.24, .84, .04), .046, .04, ap.top);
+      hand(.24, .8, .05);
+    }
+  } else {
+    for (const s of [-1, 1]) {
+      limb(V3(s * .215, .95, 0), V3(s * .235, .72, .06), .052, .046, ap.top);
+      limb(V3(s * .235, .72, .06), V3(s * .15, .62, .28), .046, .04, ap.top);
+      hand(s * .13, .61, .31);
+    }
+  }
+
+  // ---- neck & head
+  add(cyl(.048, .055, .1, 10), M(0, 1.46 + yo, 0), ap.skin);
+  const hy = 1.585 + yo, hs = [.92, 1.06, .97];
+  add(sph(.105, 18, 14), M(0, hy, 0, 0, 0, 0, ...hs), ap.skin);
+  for (const s of [-1, 1]) add(sph(.026, 8, 6), M(s * .096, hy - .008, -.005, 0, 0, 0, .5, 1, .8), ap.skin);
+  add(sph(.019, 8, 6), M(0, hy - .015, .1, 0, 0, 0, .8, 1, 1), shade(ap.skin, -.05));
+  add(new THREE.SphereGeometry(.1075, 16, 12, PI / 6, PI * 2 / 3, PI * .3, PI * .45), M(0, hy, 0, 0, 0, 0, ...hs), '#ffffff', faceRect(expr, ap.acc));
+
+  // ---- hair (front of face kept open: phi π/6..5π/6)
+  const HS = (r, ps, pl, ts, tl) => new THREE.SphereGeometry(r, 16, 10, ps, pl, ts, tl);
+  const hm = M(0, hy, 0, 0, 0, 0, ...hs), hc = ap.hair;
+  switch (ap.hairStyle) {
+    case 'thin':
+      add(HS(.111, .85 * PI, 1.3 * PI, .2 * PI, .4 * PI), hm, hc); break;
+    case 'bob':
+      add(HS(.114, 0, 2 * PI, 0, .31 * PI), hm, hc); add(HS(.118, .85 * PI, 1.3 * PI, 0, .8 * PI), hm, hc);
+      for (const s of [-1, 1]) add(box(.045, .17, .12), M(s * .1, hy - .07, -.01), hc); break;
+    case 'long':
+      add(HS(.114, 0, 2 * PI, 0, .31 * PI), hm, hc); add(HS(.116, .85 * PI, 1.3 * PI, 0, .75 * PI), hm, hc);
+      add(box(.21, .34, .06), M(0, hy - .2, -.08), hc); break;
+    case 'bun':
+      add(HS(.114, 0, 2 * PI, 0, .31 * PI), hm, hc); add(HS(.113, .85 * PI, 1.3 * PI, 0, .66 * PI), hm, hc);
+      add(sph(.052, 10, 8), M(0, hy + .06, -.105), hc); break;
+    default:
+      add(HS(.113, 0, 2 * PI, 0, .31 * PI), hm, hc); add(HS(.112, .85 * PI, 1.3 * PI, 0, .62 * PI), hm, hc);
+  }
+
+  // ---- bags (Tokyo manners: backpacks worn on the front)
+  const bc = ap.bagColor;
+  if (ap.bag === 'backpack') {
+    if (!seated) {
+      add(box(.3, .36, .14), M(0, 1.13, .2), bc); add(box(.26, .12, .05), M(0, 1.0, .29), shade(bc, .08));
+      for (const s of [-1, 1]) add(box(.04, .05, .3), M(s * .11, 1.36, .06), shade(bc, -.1));
+    } else add(box(.32, .3, .14), M(0, .66, .27), bc);
+  } else if (ap.bag === 'shoulder') {
+    if (!seated) { add(box(.08, .26, .32), M(.27, .98, -.02), bc); add(box(.025, .62, .012), M(0, 1.15, .125, 0, 0, -.62), shade(bc, -.1)); }
+    else add(box(.3, .22, .1), M(0, .63, .3), bc);
+  } else if (ap.bag === 'case') {
+    if (!seated) { const hx = ap.armUp ? -.24 : .24; add(box(.08, .28, .38), M(hx, .62, .04), bc); add(box(.02, .04, .1), M(hx, .78, .04), '#222'); }
+    else add(box(.38, .28, .08), M(0, .15, .58), bc);
+  }
+  return mergeParts(B.P, true);
+}
+
+const People = {
+  variants: [], cache: new Map(), mat: null,
+  init(atlas) {
+    const rng = mulberry32(20261202);
+    for (let i = 0; i < VARIANT_COUNT; i++) this.variants.push(makeAppearance(rng));
+    this.mat = new THREE.MeshLambertMaterial({ map: atlas, vertexColors: true, alphaTest: 0.4 });
+  },
+  // Base geometry per variant+pose; expressions only swap the face UVs (shared vertex buffers).
+  geo(v, pose, expr) {
+    const bk = v + '|' + pose;
+    let base = this.cache.get(bk);
+    if (!base) { base = buildPersonGeometry(this.variants[v], pose, 0); this.cache.set(bk, base); }
+    if (expr === 0) return base;
+    const k = bk + '|' + expr;
+    let g = this.cache.get(k);
+    if (!g) {
+      const acc = this.variants[v].acc, r0 = faceRect(0, acc), r1 = faceRect(expr, acc);
+      const du = r1[0] - r0[0], dv = r1[1] - r0[1], src = base.attributes.uv.array, uv = new Float32Array(src.length);
+      for (let i = 0; i < src.length; i += 2) {
+        const face = src[i + 1] > .5;                 // face cells live in the top rows of the atlas
+        uv[i] = src[i] + (face ? du : 0); uv[i + 1] = src[i + 1] + (face ? dv : 0);
+      }
+      g = new THREE.BufferGeometry();
+      g.setAttribute('position', base.attributes.position); g.setAttribute('normal', base.attributes.normal);
+      g.setAttribute('color', base.attributes.color); g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+      g.boundingSphere = base.boundingSphere;
+      this.cache.set(k, g);
+    }
+    return g;
+  },
+  prewarm() { for (let v = 0; v < this.variants.length; v++) for (const p of ['stand', 'seat']) for (let e = 0; e < 4; e++) this.geo(v, p, e); },
+  mesh(v, pose, expr = 0) {
+    const m = new THREE.Mesh(this.geo(v, pose, expr), this.mat);
+    m.castShadow = true; m.rotation.order = 'YXZ';
+    m.userData = { v, pose, expr, h: this.variants[v].height, bob: rand() * 6.28 };
+    m.scale.setScalar(this.variants[v].height);
+    return m;
+  },
+  setExpr(m, expr) { if (m.userData.expr === expr) return; m.userData.expr = expr; m.geometry = this.geo(m.userData.v, m.userData.pose, expr); },
+  randomVariant() { return Math.floor(rand() * VARIANT_COUNT); }
+};
+const exprLevel = p => { const t = CFG.expr.th; return p < t[0] ? 0 : p < t[1] ? 1 : p < t[2] ? 2 : 3; };
+
+/* =====================================================================
+   WORLD — car (cutaway), neighbours, platform, ground
+   ===================================================================== */
+function seatSections() {
+  const C = CFG.car, xs = C.doorXs, out = [];
+  out.push({ x0: -C.endX + 0.05, x1: xs[0] - C.doorHalf - 0.12, n: 3, prio: true });
+  for (let i = 0; i < xs.length - 1; i++) out.push({ x0: xs[i] + C.doorHalf + 0.12, x1: xs[i + 1] - C.doorHalf - 0.12, n: 7, prio: false });
+  out.push({ x0: xs[xs.length - 1] + C.doorHalf + 0.12, x1: C.endX - 0.05, n: 3, prio: true });
+  return out;
+}
+function leafGeometry(innerSign, glassParts) {
+  const B = partsBuilder(), STEEL = '#c9ced4';
+  B.box(.65, .98, .04, 0, .49, 0, STEEL); B.box(.65, .22, .04, 0, 1.79, 0, STEEL);
+  B.box(.09, .7, .04, -.28, 1.33, 0, STEEL); B.box(.09, .7, .04, .28, 1.33, 0, STEEL);
+  B.box(.035, 1.9, .046, innerSign * .3, .95, 0, CFG.lineColor);
+  glassParts.push({ geo: new THREE.BoxGeometry(.47, .7, .01), mat: M(0, 1.33, 0), color: '#ffffff' });
+  return B.P;
+}
+function buildCar(mats) {
+  const C = CFG.car, L = C.length, hw = C.halfW, top = C.cutH;
+  const B = partsBuilder(), G = [];
+  const STEEL = '#c9ced4', WHITE = '#ece9e2', LINE = CFG.lineColor, CUT = '#b8322f', DARK = '#4b4f55';
+  const glass = (w, h, d, x, y, z) => G.push({ geo: new THREE.BoxGeometry(w, h, d), mat: M(x, y, z), color: '#ffffff' });
+
+  // floor
+  B.box(L, .06, hw * 2 - .06, 0, -.03, 0, '#8f8e88');
+  B.box(L, .34, hw * 2 - .1, 0, -.23, 0, '#3a3c40');
+  B.box(L - .3, .004, 1.1, 0, .002, 0, '#9d9b94');
+  for (const dx of C.doorXs) for (const s of [-1, 1]) B.box(1.3, .006, .16, dx, .004, s * 1.3, '#e8c21a');
+
+  // side walls
+  for (const s of [-1, 1]) {
+    const zo = s * (hw - .03), zi = s * (hw - .075);
+    const spans = []; let a = -L / 2;
+    for (const dx of C.doorXs) { spans.push([a, dx - C.doorHalf]); a = dx + C.doorHalf; }
+    spans.push([a, L / 2]);
+    for (const [x0, x1] of spans) {
+      const w = x1 - x0, cx = (x0 + x1) / 2;
+      B.box(w, 1.36, .05, cx, .3, zo, STEEL); B.box(w, .98, .02, cx, .49, zi, WHITE);
+      B.box(w, top - 1.78, .05, cx, (top + 1.78) / 2, zo, STEEL); B.box(w, top - 1.78, .02, cx, (top + 1.78) / 2, zi, WHITE);
+      B.box(w, .09, .006, cx, .86, s * (hw - .002), LINE); B.box(w, .03, .006, cx, 1.84, s * (hw - .002), LINE);
+      B.box(w, .014, .1, cx, top + .007, s * (hw - .05), CUT);
+      const nW = w > 2.4 ? 2 : 1, pil = .14, winW = (w - pil * (nW + 1)) / nW;
+      for (let i = 0; i <= nW; i++) { const px = x0 + pil / 2 + i * (winW + pil); B.box(pil, .8, .05, px, 1.38, zo, STEEL); B.box(pil, .8, .02, px, 1.38, zi, WHITE); }
+      for (let i = 0; i < nW; i++) {
+        const wx = x0 + pil + winW / 2 + i * (winW + pil);
+        glass(winW, .8, .012, wx, 1.38, s * (hw - .05));
+        B.box(winW, .02, .055, wx, .99, zo, DARK); B.box(winW, .02, .055, wx, 1.77, zo, DARK);
+      }
+    }
+    for (const dx of C.doorXs) {
+      B.box(1.3, top - 1.9, .05, dx, (top + 1.9) / 2, zo, STEEL); B.box(1.3, top - 1.9, .02, dx, (top + 1.9) / 2, zi, WHITE);
+      B.box(1.3, .014, .1, dx, top + .007, s * (hw - .05), CUT);
+      for (const e of [-1, 1]) B.box(.06, 1.9, .09, dx + e * (C.doorHalf + .01), .95, s * (hw - .05), '#9aa0a7');
+      B.box(1.3, .02, .14, dx, .01, s * (hw - .06), '#7b7f85');
+      B.box(.5, .12, .03, dx, 1.97, s * (hw - .1), '#15181c'); B.box(.44, .08, .005, dx, 1.97, s * (hw - .118), '#2f6fd6');
+      if (s < 0) for (const e of [-1, 1]) {           // far-side doors stay closed (static)
+        const parts = leafGeometry(-e, G);
+        const off = M(dx + e * .325, 0, zo);
+        for (const p of parts) { p.mat = new THREE.Matrix4().multiplyMatrices(off, p.mat); B.P.push(p); }
+        const gp = G[G.length - 1]; gp.mat = new THREE.Matrix4().multiplyMatrices(off, gp.mat);
+      }
+    }
+  }
+
+  // seats, poles, racks, straps
+  const SEAT = '#4565a8', PRIO = '#b3475e', POLE = '#cfd3d8';
+  for (const sec of seatSections()) for (const s of [-1, 1]) {
+    const len = sec.x1 - sec.x0, cx = (sec.x0 + sec.x1) / 2, sw = len / sec.n, col = sec.prio ? PRIO : SEAT;
+    B.box(len, .32, .46, cx, .17, s * (hw - .33), '#6f747b');
+    for (let i = 0; i < sec.n; i++) B.box(sw - .03, .1, .47, sec.x0 + sw * (i + .5), .38, s * (hw - .33), col);
+    B.box(len, .42, .07, cx, .68, s * (hw - .12), col, s * .12);
+    for (const xe of [sec.x0, sec.x1]) {
+      B.box(.04, .95, .58, xe, .6, s * (hw - .37), '#dfe2e5');
+      B.cylY(C.cutH - .05, .018, xe, (C.cutH - .05) / 2, s * .93, POLE);
+    }
+    if (sec.n === 7) B.cylY(C.cutH - .05, .018, sec.x0 + sw * 3, (C.cutH - .05) / 2, s * .93, POLE);
+    B.box(len, .015, .32, cx, 1.76, s * (hw - .24), '#b9bec4');
+    B.cylX(len, .012, cx, 1.75, s * (hw - .4), POLE);
+    for (let bx = sec.x0 + .2; bx < sec.x1; bx += 1.2) B.box(.02, .18, .32, bx, 1.67, s * (hw - .24), '#9aa0a7');
+    B.cylX(len, .014, cx, 1.98, s * .8, POLE);
+    for (let x = sec.x0 + .18; x < sec.x1 - .1; x += .31) {
+      B.box(.022, .17, .006, x, 1.885, s * .8, '#f1f1ee');
+      B.add(new THREE.TorusGeometry(.05, .009, 6, 12), M(x, 1.765, s * .8, 0, Math.PI / 2, 0), sec.prio ? '#f2c94c' : '#f4f4f0');
+    }
+  }
+
+  // end walls with gangway doors
+  for (const s of [-1, 1]) {
+    const x = s * (L / 2 - .03);
+    B.box(.06, top + .38, hw * 2, x, (top - .38) / 2, 0, STEEL);
+    B.box(.02, top, hw * 2 - .1, x - s * .04, top / 2, 0, WHITE);
+    B.box(.025, 1.9, .8, x - s * .055, .95, 0, '#b6bbc1');
+    G.push({ geo: new THREE.BoxGeometry(.012, .6, .5), mat: M(x - s * .07, 1.4, 0), color: '#ffffff' });
+    B.box(.1, .014, hw * 2, x, top + .007, 0, CUT);
+    B.box(.9, 2.0, 1.3, s * (L / 2 + .45), 1.0, 0, '#2c2e31');      // bellows
+  }
+
+  // neighbour cars (closed roof)
+  for (const s of [-1, 1]) {
+    const cx = s * (L + 0.9);
+    B.box(L, 2.83, hw * 2, cx, 1.035, 0, STEEL);
+    B.box(L, .1, hw * 2 - .1, cx, 2.5, 0, '#7d8288');
+    B.box(3, .3, 1.8, cx, 2.7, 0, '#9ca1a7');
+    for (const z of [-1, 1]) {
+      B.box(L, .09, .006, cx, .86, z * (hw + .003), LINE); B.box(L, .03, .006, cx, 1.84, z * (hw + .003), LINE);
+      for (const dx of C.doorXs) {
+        B.box(1.3, 1.9, .008, cx + dx, .95, z * (hw + .004), '#b4bac0');
+        B.box(1.0, .7, .01, cx + dx, 1.33, z * (hw + .006), '#2a3440');
+        B.box(.04, 1.9, .012, cx + dx, .95, z * (hw + .007), LINE);
+      }
+      for (const wx of [-5, 0, 5]) B.box(2.6, .8, .01, cx + wx, 1.38, z * (hw + .005), '#2a3440');
+      for (const wx of [-8.9, 8.9]) B.box(1.0, .8, .01, cx + wx, 1.38, z * (hw + .005), '#2a3440');
+    }
+  }
+
+  const group = new THREE.Group();
+  const car = new THREE.Mesh(mergeParts(B.P, false), mats.car); car.castShadow = car.receiveShadow = true; group.add(car);
+  group.add(new THREE.Mesh(mergeParts(G, false), mats.glass));
+
+  // animated door leaves (platform side, +z)
+  const leaves = [];
+  const zo = hw - .03;
+  for (const dx of C.doorXs) {
+    const pair = [];
+    for (const e of [-1, 1]) {
+      const gp = [], lg = new THREE.Group();
+      const m = new THREE.Mesh(mergeParts(leafGeometry(-e, gp), false), mats.car); m.castShadow = true;
+      lg.add(m); lg.add(new THREE.Mesh(mergeParts(gp, false), mats.glass));
+      lg.position.set(dx + e * .325, 0, zo); group.add(lg);
+      pair.push({ g: lg, closed: dx + e * .325, open: dx + e * (.325 + .6) });
+    }
+    leaves.push(pair);
+  }
+  return { group, leaves };
+}
+
+function buildSignTexture() {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 160;
+  const tex = new THREE.CanvasTexture(cv); tex.anisotropy = 4;
+  return { cv, tex };
+}
+function drawSign(sign, routeIdx) {
+  const g = sign.cv.getContext('2d'), st = ROUTE[routeIdx];
+  const prev = ROUTE[routeIdx - 1], next = ROUTE[routeIdx + 1];
+  g.fillStyle = '#fbfbf8'; g.fillRect(0, 0, 512, 160);
+  g.fillStyle = '#1e2024'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '900 60px "Noto Sans JP","Hiragino Sans",sans-serif'; g.fillText(st.jp.split('').join(' '), 256, 54);
+  g.font = '600 26px "Barlow Condensed","Arial Narrow",sans-serif'; g.fillText(st.en, 256, 100);
+  g.fillStyle = CFG.lineColor; g.fillRect(0, 120, 512, 40);
+  g.fillStyle = '#fff'; g.font = '600 22px "Barlow Condensed","Arial Narrow",sans-serif';
+  g.textAlign = 'left'; if (prev) g.fillText('◀ ' + prev.en, 14, 141);
+  g.textAlign = 'right'; if (next) g.fillText(next.en + ' ▶', 498, 141);
+  sign.tex.needsUpdate = true;
+}
+
+function buildPlatform(mats) {
+  const B = partsBuilder(), len = 80;
+  B.box(len, 1.2, 5.6, 0, -.6, 1.56 + 2.8, '#b7b2a6');
+  B.box(len, 1.2, .02, 0, -.6, 1.555, '#6e6a62');
+  B.box(len, .004, .06, 0, .002, 1.62, '#f6f6f2');
+  B.box(len, .006, .3, 0, .003, 2.45, '#f0c419');
+  for (const dx of CFG.car.doorXs) {
+    for (const e of [-1, 1]) {
+      B.box(.05, .004, 3.2, dx + e * 1.25, .003, 4.3, '#ffffff');
+      B.box(.05, .004, 3.2, dx + e * .2, .003, 4.3, '#ffffff');
+      B.box(.3, .004, .05, dx + e * .7, .003, 2.75, '#ffffff');
+    }
+  }
+  for (const x of [-13, -6, 8.5, 15, 24, -22]) { B.box(.42, 4.2, .42, x, 2.1, 6.95, '#d8d3c6'); B.box(.5, .1, .5, x, .05, 6.95, '#9a958a'); }
+  // opposite island platform (scenery)
+  B.box(len, 1.2, 4.8, 0, -.6, -8.6, '#b7b2a6'); B.box(len, .006, .3, 0, .003, -6.6, '#f0c419');
+  B.box(len, .004, .06, 0, .002, -6.24, '#f6f6f2');
+  const group = new THREE.Group();
+  const m = new THREE.Mesh(mergeParts(B.P, false), mats.car); m.receiveShadow = true; group.add(m);
+  // station name sign facing the player
+  const sign = buildSignTexture();
+  const board = new THREE.Mesh(new THREE.PlaneGeometry(2.6, .81), new THREE.MeshBasicMaterial({ map: sign.tex }));
+  board.position.set(0, 2.05, 6.15); group.add(board);
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(2.7, .9, .05), new THREE.MeshLambertMaterial({ color: '#8b9097' }));
+  frame.position.set(0, 2.05, 6.12); group.add(frame);
+  for (const e of [-1, 1]) { const leg = new THREE.Mesh(new THREE.CylinderGeometry(.04, .04, 1.6, 8), frame.material); leg.position.set(e * 1.1, .8, 6.12); group.add(leg); }
+  return { group, sign };
+}
+
+function buildGround(mats) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = '#6c665d'; g.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2600; i++) { const v = 80 + Math.random() * 70 | 0; g.fillStyle = `rgb(${v},${v - 6},${v - 14})`; g.fillRect(Math.random() * 256, Math.random() * 256, 2 + Math.random() * 3, 2 + Math.random() * 3); }
+  g.fillStyle = 'rgba(150,146,138,.95)'; for (let i = 0; i < 4; i++) g.fillRect(i * 64 + 20, 0, 24, 256);
+  const tex = new THREE.CanvasTexture(c); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(300 / 2.4, 40 / 2.4);
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(300, 40), new THREE.MeshLambertMaterial({ map: tex }));
+  plane.rotation.x = -Math.PI / 2; plane.position.set(0, -1.16, -6); plane.receiveShadow = true;
+  const B = partsBuilder();
+  for (const tz of [0, -4.4]) for (const e of [-1, 1]) B.box(300, .14, .07, 0, -1.09, tz + e * .53, '#80838a');
+  const rails = new THREE.Mesh(mergeParts(B.P, false), mats.car);
+  const group = new THREE.Group(); group.add(plane, rails);
+  return { group, tex };
+}
+
+/* =====================================================================
+   PHYSICS — 2D crowd simulation on the car floor (x along car, z across)
+   Body: {x,z,vx,vz,r,state,side,door,home,mesh,...}
+   state: 'inside' | 'boarding' | 'pushing'   side: 'in' | 'out'
+   ===================================================================== */
+const Sim = {
+  bodies: [], doorOpen: [0, 0, 0, 0], inertiaX: 0,
+  add(b) { this.bodies.push(b); },
+  remove(b) { const i = this.bodies.indexOf(b); if (i >= 0) this.bodies.splice(i, 1); },
+  step(dt) {
+    const n = Math.max(1, Math.ceil(dt * CFG.phys.substepHz)), h = dt / n;
+    for (let s = 0; s < n; s++) this.sub(h);
+  },
+  sub(h) {
+    const B = this.bodies, n = B.length, P = CFG.phys, HW = CFG.car.halfW;
+    for (let i = 0; i < n; i++) { const b = B[i]; b.ax = 0; b.az = 0; b.pAcc = 0; b.near = 0; }
+    for (let i = 0; i < n; i++) {
+      const a = B[i];
+      for (let j = i + 1; j < n; j++) {
+        const b = B[j], R = a.r + b.r, Rn = R + .15;
+        const dx = b.x - a.x; if (dx > Rn || dx < -Rn) continue;
+        const dz = b.z - a.z; if (dz > Rn || dz < -Rn) continue;
+        const d2 = dx * dx + dz * dz; if (d2 >= Rn * Rn) continue;
+        if ((a.z > HW) !== (b.z > HW) && !inDoorGap(a) && !inDoorGap(b)) continue;   // wall between them
+        a.near++; b.near++;
+        if (d2 >= R * R) continue;
+        const d = Math.sqrt(d2) || 1e-4, o = R - d, nx = dx / d, nz = dz / d;
+        const f = P.k1 * o + P.k2 * o * o;
+        a.ax -= nx * f; a.az -= nz * f; b.ax += nx * f; b.az += nz * f;
+        const rel = o / R; a.pAcc += rel; b.pAcc += rel;
+        const lim = R * P.maxOverlap;
+        if (o > lim) { const c = (o - lim) * .5; a.x -= nx * c; a.z -= nz * c; b.x += nx * c; b.z += nz * c; }
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const b = B[i];
+      behave(b);
+      b.vx = (b.vx + b.ax * h) * P.damp; b.vz = (b.vz + b.az * h) * P.damp;
+      const sp = Math.hypot(b.vx, b.vz); if (sp > P.maxSpeed) { b.vx *= P.maxSpeed / sp; b.vz *= P.maxSpeed / sp; }
+      b.x += b.vx * h; b.z += b.vz * h;
+      constrain(b);
+    }
+  }
+};
+function nearestDoor(x) { const xs = CFG.car.doorXs; let bi = 0, bd = 1e9; for (let i = 0; i < xs.length; i++) { const d = Math.abs(x - xs[i]); if (d < bd) { bd = d; bi = i; } } return bi; }
+function inDoorGap(b) { const di = nearestDoor(b.x), gap = CFG.car.doorHalf * Sim.doorOpen[di]; return gap > .18 && Math.abs(b.x - CFG.car.doorXs[di]) < gap; }
+
+function behave(b) {
+  const C = CFG.car, P = CFG.phys;
+  if (b.state === 'inside') {
+    b.ax += Sim.inertiaX;
+    const di = nearestDoor(b.x);
+    if (Game.pushPow > 0 && b.side === 'in' && Math.abs(b.x - C.doorXs[Game.pushDoor]) < 1.0 && b.z > .4)
+      b.az -= Game.pushPow * CFG.push.drive * CFG.push.areaGain;                            // swipe keeps squeezing the doorway crowd inward
+    if (Game.paT > 0 && !b.stubborn && !b.special) b.az += clamp(-b.z * 2, -CFG.pa.drive, CFG.pa.drive);   // announcement: move to the center
+    const D = Game.drunk;
+    if (D && D !== b && b.side === 'in') {                                                  // everyone keeps away from the drunk
+      const ddx = b.x - D.x, ddz = b.z - D.z, dd = Math.hypot(ddx, ddz), R = CFG.drunk.avoidR;
+      if (dd < R && dd > 1e-3) { const k = CFG.drunk.avoid * (1 - dd / R); b.ax += ddx / dd * k; b.az += ddz / dd * k; }
+    }
+    if (b.drunk) {                                                                          // drunk: staggers around
+      b.ax += Math.sin(Game.pt * 2.3 + b.face * 5) * CFG.drunk.wobble;
+      b.az += Math.cos(Game.pt * 1.7 + b.face * 3) * CFG.drunk.wobble;
+    }
+    else if (b.stubborn) {                                                                       // door-stander: walk to / hold the spot by the door (can be pushed)
+      const S = CFG.stubborn, tx = b.stubborn.x - b.x, tz = b.stubborn.z - b.z, d = Math.hypot(tx, tz);
+      const sp = Math.min(S.speed, d * 3), tvx = d > 1e-3 ? tx / d * sp : 0, tvz = d > 1e-3 ? tz / d * sp : 0;
+      b.ax += clamp((tvx - b.vx) * 6, -S.drive, S.drive); b.az += clamp((tvz - b.vz) * 6, -S.drive, S.drive);
+    }
+    else if (Sim.doorOpen[di] > .1 && Math.abs(b.x - C.doorXs[di]) < .8 && b.z > .7) b.az -= .9;   // hold on, don't get pushed out
+    else if (b.pAcc < .05 && !specialWaiting(b.home)) {                                     // with room, drift back toward own door (not while a priority passenger waits there)
+      const tx = C.doorXs[b.home] - b.x, tz = .65 - b.z, d = Math.hypot(tx, tz);
+      if (d > .9) { b.ax += tx / d * P.doorPull; b.az += tz / d * P.doorPull; }
+    }
+  } else if (b.state === 'alighting') {
+    b.ax += Sim.inertiaX;
+    let best = -1, bd = 1e9;
+    for (let i = 0; i < C.doorXs.length; i++) if (Sim.doorOpen[i] > .5) { const d = Math.abs(C.doorXs[i] - b.x); if (d < bd) { bd = d; best = i; } }
+    if (best >= 0) {
+      const A = CFG.alight, tx = C.doorXs[best] - b.x;
+      const tz = (Math.abs(tx) < .45 || b.z > 1.0) ? 3.0 - b.z : .7 - b.z;
+      // crowd around them: 0 = room to move (quick exit), 1 = packed (struggles, needs the player's help)
+      const crowd = clamp(((b.ps || 0) - A.crowdLo) / (A.crowdHi - A.crowdLo), 0, 1);
+      const spd = lerp(A.speed, A.slowSpeed, crowd), drv = lerp(A.drive, A.slowDrive, crowd);
+      const d = Math.hypot(tx, tz) || 1, tvx = tx / d * spd, tvz = tz / d * spd;
+      b.ax += clamp((tvx - b.vx) * 7, -drv, drv); b.az += clamp((tvz - b.vz) * 7, -drv, drv);
+    }
+  } else if (b.state === 'boarding' || b.state === 'pushing') {
+    if (b.guided) return;                                                                   // held by the finger: Grab drives it
+    const dx = C.doorXs[b.door];
+    const lat = b.state === 'pushing' ? 2.5 : 1, tvx = clamp((dx - b.x) * 2.5, -lat, lat), tvz = b.state === 'boarding' ? -1.15 : -.55;
+    const cap = b.state === 'boarding' ? P.boardDrive : 2.2;
+    b.ax += clamp((tvx - b.vx) * 7, -cap, cap);
+    if (!(b.state === 'pushing' && b.vz < tvz)) b.az += clamp((tvz - b.vz) * 7, -cap, cap);   // never brake a shove
+    if (Game.pushPow > 0 && (b.state === 'pushing' || (b.door === Game.pushDoor && b.side === 'out'))) b.az -= Game.pushPow * CFG.push.drive;
+    if (b.state === 'boarding' && b.side === 'in' && b.z < 1.15) { b.state = 'inside'; b.home = b.door; }
+  }
+}
+
+function constrain(b) {
+  const C = CFG.car, m = b.r * .6;
+  const di = nearestDoor(b.x), dx = C.doorXs[di], gap = C.doorHalf * Sim.doorOpen[di];
+  const gx = gap - m * .5, open = gap > .18, within = open && Math.abs(b.x - dx) < gx;
+  const mid = (C.wallIn + C.wallOut) / 2;
+  if (b.side === 'in') {
+    if (within) { if (b.z > mid) b.side = 'out'; }
+    else if (b.z > C.wallIn - m) {
+      if (b.z > C.wallIn && open) b.x = clamp(b.x, dx - gx, dx + gx);
+      else { b.z = C.wallIn - m; if (b.vz > 0) b.vz *= -.1; }
+    }
+  } else {
+    if (within) { if (b.z < mid) b.side = 'in'; }
+    else if (b.z < C.wallOut + m) {
+      if (b.z < C.wallOut && open) b.x = clamp(b.x, dx - gx, dx + gx);
+      else { b.z = C.wallOut + m; if (b.vz < 0) b.vz *= -.1; }
+    }
+    if (b.z > 6.4) b.z = 6.4;
+    b.x = clamp(b.x, -35, 35);
+  }
+  if (b.side === 'in') {
+    const nearDoor = Math.abs(b.x - dx) < C.doorHalf + .12;
+    const limDoor = C.wallIn - m, limSeat = C.seatEdge - m;
+    if (b.z < -(nearDoor ? limDoor : limSeat)) { const L = -(nearDoor ? limDoor : limSeat); b.z += (L - b.z) * (nearDoor ? 1 : .4); if (b.vz < 0) b.vz *= .2; }
+    if (!nearDoor && b.z > limSeat) { b.z += (limSeat - b.z) * .4; if (b.vz > 0) b.vz *= .2; }
+    const ex = C.endX - m;
+    if (b.x > ex) { b.x = ex; if (b.vx > 0) b.vx = 0; } else if (b.x < -ex) { b.x = -ex; if (b.vx < 0) b.vx = 0; }
+  }
+}
+
+/* =====================================================================
+   RENDER SETUP
+   ===================================================================== */
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+const coarse = matchMedia('(pointer:coarse)').matches;
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, coarse ? 1.6 : 2));
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#cfdde9'); scene.fog = new THREE.Fog('#cfdde9', 45, 140);
+const camera = new THREE.PerspectiveCamera(38, 1, .1, 400);
+
+scene.add(new THREE.HemisphereLight(0xf3f6ff, 0x5f5a50, .85));
+const sun = new THREE.DirectionalLight(0xffffff, .72);
+sun.position.set(6, 20, 10); sun.target.position.set(0, 0, 2);
+sun.castShadow = true; sun.shadow.mapSize.set(coarse ? 1024 : 2048, coarse ? 1024 : 2048);
+Object.assign(sun.shadow.camera, { left: -15, right: 15, top: 9, bottom: -9, near: 1, far: 50 });
+sun.shadow.bias = -0.0008;
+scene.add(sun, sun.target);
+
+const MATS = {
+  car: new THREE.MeshLambertMaterial({ vertexColors: true }),
+  glass: new THREE.MeshLambertMaterial({ vertexColors: true, color: '#a9cbe0', transparent: true, opacity: .28, depthWrite: false })
+};
+People.init(buildFaceAtlas());
+People.prewarm();
+
+const trainRoot = new THREE.Group(); scene.add(trainRoot);
+const CAR = buildCar(MATS); trainRoot.add(CAR.group);
+const PLATFORM = buildPlatform(MATS); scene.add(PLATFORM.group);
+const GROUND = buildGround(MATS); scene.add(GROUND.group);
+
+const handRing = new THREE.Mesh(new THREE.RingGeometry(CFG.hand.radius * .8, CFG.hand.radius, 40),
+  new THREE.MeshBasicMaterial({ color: '#ffb23a', transparent: true, opacity: 0, depthWrite: false }));
+handRing.rotation.x = -Math.PI / 2; trainRoot.add(handRing);
+// PERFECT zone on the door sill of the push door (visible in the push phase only)
+const perfectZone = new THREE.Mesh(new THREE.PlaneGeometry(CFG.car.doorHalf * 2, CFG.push.perfectZ1 - CFG.push.perfectZ0),
+  new THREE.MeshBasicMaterial({ color: '#7a4a1e', transparent: true, opacity: .25, depthWrite: false }));
+perfectZone.rotation.x = -Math.PI / 2; perfectZone.position.set(0, .016, (CFG.push.perfectZ0 + CFG.push.perfectZ1) / 2);
+perfectZone.visible = false; trainRoot.add(perfectZone);
+// Blinking triangle on the platform at the final push door (board / pushPrep only), pointing at the car
+const doorMarker = new THREE.Mesh(new THREE.CircleGeometry(.35, 3),
+  new THREE.MeshBasicMaterial({ color: '#f15a22', transparent: true, opacity: .5, depthWrite: false }));
+doorMarker.rotation.set(-Math.PI / 2, 0, Math.PI / 2); doorMarker.position.set(0, .02, 2.3);
+doorMarker.visible = false; trainRoot.add(doorMarker);
+// Floor area inside the car at the push door: "make room here" before the last-minute rush
+const rushZone = new THREE.Mesh(new THREE.PlaneGeometry(CFG.car.doorHalf * 2 + .5, 1.1),
+  new THREE.MeshBasicMaterial({ color: '#f15a22', transparent: true, opacity: .3, depthWrite: false }));
+rushZone.rotation.x = -Math.PI / 2; rushZone.position.set(0, .014, .85);
+rushZone.visible = false; trainRoot.add(rushZone);
+// Floor patches in front of each door: flash red while travelling if that door will be BUSY at the next stop ("clear this area")
+const CRUSH = CFG.car.doorXs.map(dx => {
+  const z = new THREE.Mesh(new THREE.PlaneGeometry(CFG.car.doorHalf * 2 + .5, 1.1), new THREE.MeshBasicMaterial({ color: '#e53935', transparent: true, opacity: .3, depthWrite: false }));
+  z.rotation.x = -Math.PI / 2; z.position.set(dx, .013, .85); z.visible = false; trainRoot.add(z); return z;
+});
+// Warning sign right above the door where the last-minute rush will arrive
+const RUSHSIGN = (() => {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
+  const g = cv.getContext('2d');
+  roundRect(g, 6, 6, 244, 116, 18); g.fillStyle = '#e33'; g.fill(); g.strokeStyle = '#ffd34d'; g.lineWidth = 8; g.stroke();
+  g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '900 46px "Noto Sans JP","Hiragino Sans",sans-serif'; g.fillText('⚠ 注意', 128, 50);
+  g.font = '700 30px "Barlow Condensed","Arial Narrow",sans-serif'; g.fillText('RUSH!', 128, 94);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true }));
+  s.scale.set(1.5, .75, 1); s.position.set(0, 2.5, 1.0); s.renderOrder = 12; s.visible = false; trainRoot.add(s);
+  return s;
+})();
+// Next-station crowd forecast: one card above each door (shown while travelling / arriving)
+const FORECAST = CFG.car.doorXs.map(dx => {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
+  const tex = new THREE.CanvasTexture(cv);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  s.scale.set(1.3, .65, 1); s.position.set(dx, 2.5, 1.0); s.renderOrder = 11; s.visible = false; trainRoot.add(s);
+  return { cv, tex, s };
+});
+function showForecast(i) {
+  const st = STAGES[i]; if (!st) return;
+  stationDoorCounts(i).forEach((n, d) => {
+    const F = FORECAST[d], g = F.cv.getContext('2d'), r = n / Math.max(1, st.perDoor);
+    const lv = r >= 1.2 ? 2 : r >= .9 ? 1 : 0;
+    g.clearRect(0, 0, 256, 128);
+    roundRect(g, 6, 6, 244, 116, 18); g.fillStyle = ['#2f9b5a', '#d89a1a', '#d23a3a'][lv]; g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 6; g.stroke();
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '900 44px "Noto Sans JP","Hiragino Sans",sans-serif'; g.fillText(['空', '並', '混'][lv] + ' ' + n + '人', 128, 48);
+    g.font = '700 30px "Barlow Condensed","Arial Narrow",sans-serif';
+    g.fillText(d === st.push.door ? '▲ RUSH?' : ['EMPTY', 'NORMAL', 'BUSY'][lv], 128, 96);
+    F.tex.needsUpdate = true; F.s.visible = true;
+  });
+}
+function hideForecast() { for (const F of FORECAST) F.s.visible = false; }
+
+/* =====================================================================
+   CAMERA — modes: title / top / side, with tween between them
+   ===================================================================== */
+const Cam = { mode: 'title', from: null, t: 1, dur: 1, cur: null, shake: 0, time: 0, zoom: 1, pan: V3(0, 0, 0), applied: null };
+const CAMS = {
+  title() {
+    const a = Cam.time * .07;
+    return { pos: V3(Math.sin(a) * 15, 9, Math.cos(a) * 15 + 2), target: V3(0, .4, .8), up: V3(0, 1, 0), fov: 40 };
+  },
+  top() {
+    const aspect = camera.aspect, fov = 38, tv = Math.tan(THREE.MathUtils.degToRad(fov / 2));
+    const portrait = aspect < 1, along = 21.6, across = 8.6, cz = 2.3;
+    const W = portrait ? across : along, H = portrait ? along : across;
+    const d = Math.max(H / 2 / tv, W / 2 / (tv * aspect)) * 1.04;
+    const tilt = THREE.MathUtils.degToRad(portrait ? 12 : 24);
+    return { pos: V3(0, .4 + Math.cos(tilt) * d, cz + Math.sin(tilt) * d), target: V3(0, .4, cz), up: portrait ? V3(-1, 0, 0) : V3(0, 1, 0), fov };
+  },
+  side() {
+    const dx = CFG.car.doorXs[Game.pushDoor], fov = 50, tv = Math.tan(THREE.MathUtils.degToRad(fov / 2));
+    const d = Math.max(2.1 / (tv * camera.aspect), 4.2);
+    return { pos: V3(dx, 2.9, 1.45 + d), target: V3(dx, .85, .75), up: V3(0, 1, 0), fov };
+  }
+};
+// Tween starts from the actually displayed view (incl. zoom/pan), then zoom/pan reset for the new mode.
+function camGo(mode, dur) {
+  const src = Cam.applied || Cam.cur;
+  Cam.from = src ? { pos: src.pos.clone(), target: src.target.clone(), up: src.up.clone(), fov: src.fov } : null;
+  Cam.zoom = 1; Cam.pan.set(0, 0, 0);
+  Cam.mode = mode; Cam.t = 0; Cam.dur = dur;
+}
+function camPan(v) {
+  Cam.pan.add(v); Cam.pan.y = 0;
+  Cam.pan.x = clamp(Cam.pan.x, -10, 10); Cam.pan.z = clamp(Cam.pan.z, -3, 4);
+}
+function camUpdate(dt) {
+  Cam.time += dt;
+  const goal = CAMS[Cam.mode]();
+  if (Cam.from && Cam.t < 1) {
+    Cam.t = Math.min(1, Cam.t + dt / Cam.dur); const e = easeIO(Cam.t), f = Cam.from;
+    Cam.cur = { pos: f.pos.clone().lerp(goal.pos, e), target: f.target.clone().lerp(goal.target, e),
+                up: f.up.clone().lerp(goal.up, e).normalize(), fov: lerp(f.fov, goal.fov, e) };
+  } else Cam.cur = goal;
+  const tgt = Cam.cur.target.clone().add(Cam.pan);
+  const pos = tgt.clone().add(Cam.cur.pos.clone().sub(Cam.cur.target).multiplyScalar(1 / Cam.zoom));
+  Cam.applied = { pos, target: tgt, up: Cam.cur.up.clone(), fov: Cam.cur.fov };
+  Cam.shake = Math.max(0, Cam.shake - dt * .25);
+  const s = Cam.shake;
+  camera.position.copy(pos).add(V3((rand() - .5) * s, (rand() - .5) * s, (rand() - .5) * s));
+  camera.up.copy(Cam.cur.up);
+  camera.lookAt(tgt);
+  if (camera.fov !== Cam.cur.fov) { camera.fov = Cam.cur.fov; camera.updateProjectionMatrix(); }
+}
+
+/* =====================================================================
+   UI — DOM only, no game logic
+   ===================================================================== */
+const $ = id => document.getElementById(id);
+const UI = {
+  bannerTimer: 0,
+  showTitle(best, stars) {
+    $('title').classList.remove('hidden'); $('bestLine').textContent = best > 0 ? 'BEST ' + best + (stars ? '  ★' + stars : '') : '';
+  },
+  hideTitle() { $('title').classList.add('hidden'); },
+  showHud(on) { $('hud').classList.toggle('hidden', !on); $('tBar').classList.toggle('hidden', !on); $('stress').classList.toggle('hidden', !on); $('goals').classList.toggle('hidden', !on); },
+  setGoals(st) {
+    for (let i = 0; i < 3; i++) { const el = $('g' + i), c = 'gc ' + st[i]; if (el.className !== c) el.className = c; }
+  },
+  setPA(show, n, on) {
+    const b = $('paBtn'); b.classList.toggle('hidden', !show);
+    if (!show) return;
+    const t = '×' + n; if ($('paCnt').textContent !== t) $('paCnt').textContent = t;
+    b.classList.toggle('empty', n <= 0); b.classList.toggle('on', on);
+  },
+  setStress(v) {
+    const f = $('sFill'), c = v < .4 ? '#3fbf6a' : v < .7 ? '#f2c94c' : '#e33';
+    f.style.transform = `scaleX(${clamp(v, 0, 1)})`;
+    if (f.dataset.c !== c) { f.style.background = c; f.dataset.c = c; }
+  },
+  setStation(r) { $('hJp').textContent = ROUTE[r].jp; $('hEn').textContent = ROUTE[r].en; },
+  setCount(n, load) {
+    const el = $('cNum'), txt = String(n).padStart(3, '0');
+    if (el.textContent !== txt) { el.textContent = txt; }
+    $('cLoad').textContent = load + '%';
+  },
+  bump(text) { const el = $('cNum'); el.classList.add('bump'); setTimeout(() => el.classList.remove('bump'), 120);
+    this.quip(text || '+1'); },
+  quip(text) { const p = $('pop'); p.textContent = text; p.classList.remove('go'); void p.offsetWidth; p.classList.add('go'); },
+  setTimer(frac, warn) { $('tFill').style.transform = `scaleX(${clamp(frac, 0, 1)})`; $('tBar').classList.toggle('warn', !!warn); },
+  banner(main, sub, dur = 1.8, alert = false) {
+    $('bMain').textContent = main; $('bSub').textContent = sub || '';
+    const b = $('banner'); b.classList.toggle('alert', alert); b.classList.add('show'); this.bannerTimer = dur;
+  },
+  update(dt) { if (this.bannerTimer > 0) { this.bannerTimer -= dt; if (this.bannerTimer <= 0) $('banner').classList.remove('show'); } },
+  hint(id, on) { $(id).classList.toggle('show', on); },
+  viewCtl(show, side, doors, nudge) {
+    const v = $('viewCtl');
+    v.classList.toggle('hidden', !show); v.classList.toggle('side', side);
+    v.classList.toggle('doors', doors); v.classList.toggle('nudge', nudge);
+  },
+  setDelay(d, show) {
+    const el = $('delayTag'), on = show && d > .05;
+    el.classList.toggle('hidden', !on);
+    if (on) { const t = '遅延 +' + d.toFixed(1) + 's Delay'; if (el.textContent !== t) el.textContent = t; }
+  },
+  showResult(r) {
+    $('rNum').textContent = r.score; $('rCount').textContent = r.count; $('rBreak').textContent = r.breakdown || '';
+    const bz = $('rBadges'); bz.textContent = '';
+    for (const b of r.badges || []) {
+      const s = document.createElement('span'), sm = document.createElement('small');
+      s.textContent = b.jp; sm.textContent = b.en; s.appendChild(sm); bz.appendChild(s);
+    }
+    bz.classList.toggle('hidden', !(r.badges && r.badges.length));
+    $('rLoad').textContent = r.load + '%'; $('rBest').textContent = r.best;
+    $('rDelay').textContent = Math.round(r.delay || 0) + 's'; $('rOnTime').classList.toggle('hidden', (r.delay || 0) > 0);
+    $('rRankJp').textContent = r.rank.jp; $('rRankEn').textContent = r.rank.en;
+    $('result').classList.remove('hidden');
+    const h = $('rHanko'); h.classList.remove('stamp'); void h.offsetWidth; h.classList.add('stamp');
+  },
+  hideResult() { $('result').classList.add('hidden'); }
+};
+
+/* =====================================================================
+   GAME — state, stations/queues, phase machine
+   ===================================================================== */
+const Game = {
+  phase: 'title', pt: 0, stageIdx: 0, timeLeft: 0, timeMax: 1,
+  seated: [], queues: [], spawnT: [0, 0, 0, 0], doorTarget: [0, 0, 0, 0],
+  platformX: 0, platV: 0, saved: Store.load(), seatedTimer: 0, hintT: 0, finalCount: 0, pushDoor: 2, rushPending: 0, rushT: 0,
+  delay: 0, stationDelay: 0, carryDelay: 0, stationStart: 0,
+  jamSeq: [], jamClock: 0, jamExtra: 0, leavers: [], pushBackCD: 0,
+  specials: [],
+  specialBoarded: 0, maxCombo: 0, combo: 0, lastPushT: -99,
+  starTotal: 0, stationMissed: 0, stationLeft: 0,
+  stationStars: [], missedJudged: false, starJudged: false, pushPow: 0,
+  events: [], painSum: 0, painTime: 0, specialTotal: 0, perfectHinted: false,
+  paLeft: 0, paT: 0, doorHinted: false,
+  alightOk: 0, alightMiss: 0, rushWarned: false, chimed: false, guideBoard: false, guideTravel: false,
+  drunk: null, drunkOut: 0, drunkMiss: 0, drunkT: 0, drunkCall: false
+};
+
+// ---------- people placement ----------
+function makeBody(mesh, state, door, side) {
+  const ap = People.variants[mesh.userData.v];
+  return { x: mesh.position.x, z: mesh.position.z, vx: 0, vz: 0, r: CFG.person.r * ap.width + (ap.bag === 'backpack' ? .02 : 0),
+    state, side, door, home: door, mesh, ps: 0, pAcc: 0, near: 0, ax: 0, az: 0,
+    heading: mesh.rotation.y, face: (rand() - .5) * 1.5 };
+}
+function spawnSeated() {
+  for (const p of Game.seated) trainRoot.remove(p.mesh);
+  Game.seated = [];
+  const hw = CFG.car.halfW;
+  for (const sec of seatSections()) for (const s of [-1, 1]) {
+    const sw = (sec.x1 - sec.x0) / sec.n;
+    for (let i = 0; i < sec.n; i++) {
+      const m = People.mesh(People.randomVariant(), 'seat');
+      const x = sec.x0 + sw * (i + .5);
+      m.position.set(x, 0, s * (hw - .3)); m.rotation.y = s > 0 ? Math.PI : 0;
+      trainRoot.add(m); Game.seated.push({ mesh: m, x, side: s, ps: 0 });
+    }
+  }
+}
+function spawnInitialStanding(n) {
+  let tries = 0;
+  while (n > 0 && tries++ < 500) {
+    const x = (rand() - .5) * 18, z = (rand() - .5) * 1.1;
+    if (Sim.bodies.some(b => Math.hypot(b.x - x, b.z - z) < .55)) continue;
+    const m = People.mesh(People.randomVariant(), 'stand');
+    m.position.set(x, 0, z); trainRoot.add(m);
+    const b = makeBody(m, 'inside', nearestDoor(x), 'in'); b.heading = b.face; Sim.add(b); n--;
+  }
+}
+function clearStanding() { for (const b of Sim.bodies) trainRoot.remove(b.mesh); Sim.bodies.length = 0; }
+
+// ---------- queues on the platform ----------
+function clearPlatformPeople() {
+  for (const c of [...PLATFORM.group.children]) if (c.userData && c.userData.pose) PLATFORM.group.remove(c);
+  Game.queues = [];
+}
+function makeQueue(door, lineXs, count, z0) {
+  const q = { door, cx: CFG.car.doorXs[door], lineXs, z0, lines: lineXs.map(() => []) };
+  for (let i = 0; i < count; i++) {
+    const li = i % lineXs.length, m = People.mesh(People.randomVariant(), 'stand');
+    q.lines[li].push(m);
+    m.position.copy(queueSlot(q, li, q.lines[li].length - 1)); m.rotation.y = Math.PI;
+    PLATFORM.group.add(m);
+  }
+  return q;
+}
+function queueSlot(q, li, k) { return V3(q.cx + q.lineXs[li] + (k % 2 ? .04 : -.04), 0, q.z0 + k * .5 + (q.lineXs[li] === 0 ? .25 : 0)); }
+function queueSize(q) { return q.lines.reduce((s, l) => s + l.length, 0); }
+// Put an existing platform person at the back of the shortest line (they walk there).
+function addToQueue(q, m) {
+  let li = 0;
+  for (let i = 1; i < q.lines.length; i++) if (q.lines[i].length < q.lines[li].length) li = i;
+  q.lines[li].push(m); m.rotation.y = Math.PI;
+}
+// Last-minute rushers arrive one by one from the platform ends instead of appearing at once.
+function updateRush(dt) {
+  const q = Game.queues[0];
+  if (Game.rushPending <= 0 || !q) return;
+  Game.rushT -= dt; if (Game.rushT > 0) return;
+  const st = STAGES[Game.stageIdx];
+  const m = People.mesh(People.randomVariant(), 'stand'), s = rand() < .5 ? -1 : 1;
+  m.position.set(q.cx + s * (3 + rand() * 3), 0, 3.2 + rand() * 2.4); m.rotation.y = Math.PI;
+  PLATFORM.group.add(m); addToQueue(q, m);
+  Game.rushPending--;
+  Game.rushT = Math.max(.12, st.push.time * .6 / Math.max(1, st.push.crowd)) * (.6 + rand() * .8);
+}
+function takeFromQueue(q) {
+  let best = -1;
+  for (let i = 0; i < q.lines.length; i++) if (q.lines[i].length && (best < 0 || q.lines[i].length > q.lines[best].length)) best = i;
+  return best < 0 ? null : q.lines[best].shift();
+}
+function boardFromPlatform(mesh, state, door) {
+  const w = mesh.getWorldPosition(V3(0, 0, 0)).sub(trainRoot.position);
+  mesh.position.copy(w); trainRoot.add(mesh);
+  const b = makeBody(mesh, state, door, 'out'); b.heading = Math.PI; Sim.add(b); return b;
+}
+function strandBody(b, expr) {
+  Sim.remove(b);
+  const w = b.mesh.getWorldPosition(V3(0, 0, 0)).sub(PLATFORM.group.position);
+  b.mesh.position.copy(w); b.mesh.position.z = Math.max(w.z, 1.85); PLATFORM.group.add(b.mesh);
+  b.mesh.rotation.set(0, Math.PI, 0); People.setExpr(b.mesh, expr);
+}
+
+function setupStation(i) {
+  clearSpecials();
+  clearPlatformPeople();
+  Game.missedJudged = false; Game.starJudged = false; Game.stationDelay = 0;   // goal chips start fresh for this station
+  Game.rushPending = 0; Game.rushT = 0; Game.leavers = [];
+  const st = STAGES[i];
+  stationDoorCounts(i).forEach((n, d) => Game.queues.push(makeQueue(d, QUEUE_LINES, n, 2.8)));
+  spawnSpecials(st);
+  drawSign(PLATFORM.sign, st.route);
+}
+// Queue size per door for station i (incl. that station's event) — used by both the real queues and the forecast
+function stationDoorCounts(i) {
+  const st = STAGES[i], nd = CFG.car.doorXs.length, out = [], mul = (Game.events[i] && Game.events[i].perDoorMul) || 1;
+  for (let d = 0; d < nd; d++) {
+    const w = (st.doorWeights && st.doorWeights[d] != null) ? st.doorWeights[d] : 1;   // e.g. the door by the stairs gets busier
+    out.push(Math.round(st.perDoor * w * mul));
+  }
+  return out;
+}
+
+
+// ---------- counting ----------
+function countAboard() { let n = Game.seated.length; for (const b of Sim.bodies) if (b.side === 'in') n++; return n; }
+const loadPct = n => Math.round(n / CFG.capacity * 100);
+// 0..1 loudness for the platform murmur: more people on the platform = noisier; fades as the train leaves.
+function platformCrowdLevel() {
+  if (Game.phase === 'title' || Game.phase === 'result') return 0;
+  let n = 0;
+  for (const c of PLATFORM.group.children) if (c.userData && c.userData.pose) n++;
+  for (const b of Sim.bodies) if (b.side === 'out') n++;
+  const near = clamp(1 - Math.abs(Game.platformX) / 40, 0, 1);
+  return clamp(n / 60, 0, 1) * near;
+}
+// 0..1 how squeezed the car feels (squeezed faces count 1, agony faces count 2).
+function crowdPainLevel() {
+  if (Game.phase === 'title' || Game.phase === 'result') return 0;
+  let n = 0;
+  for (const b of Sim.bodies) if (b.side === 'in') { const e = b.mesh.userData.expr; if (e >= 2) n += e - 1; }
+  return clamp(n / 40, 0, 1);
+}
+
+// ---------- player actions ----------
+function handSwipe(a, b, dt) {
+  const H = CFG.hand;
+  const vx = clamp((b.x - a.x) / dt, -H.maxSpeed, H.maxSpeed), vz = clamp((b.z - a.z) / dt, -H.maxSpeed, H.maxSpeed);
+  for (const p of Sim.bodies) {
+    if (p.side !== 'in' && p.state !== 'boarding' && p.state !== 'pushing' && p.state !== 'alighting') continue;
+    const d = distSeg(p.x, p.z, a.x, a.z, b.x, b.z);
+    if (d < H.radius) { const k = H.blend * (1 - d / H.radius); p.vx += (vx - p.vx) * k; p.vz += (vz - p.vz) * k; }
+  }
+  handRing.position.set(b.x, .03, b.z); handRing.material.opacity = .55;
+}
+function applyPush(px) {
+  const P = CFG.push, dx = CFG.car.doorXs[Game.pushDoor];
+  const g = Math.min(px / window.innerHeight * P.gain, P.maxKick);
+  Game.pushPow = Math.min(1, Game.pushPow + px / window.innerHeight * P.powGain);
+  for (const b of Sim.bodies) {
+    if (b.state === 'pushing' || (b.state === 'boarding' && b.door === Game.pushDoor && b.side === 'out')) {
+      let k = g;
+      if (b.state === 'pushing' && b.z >= P.perfectZ0 && b.z <= P.perfectZ1 && g >= P.perfectMinKick) { k *= P.perfectMul; b.perfect = true; }
+      b.vz -= k; b.squash = Math.min(1, (b.squash || 0) + k * .3);
+    }
+    else if (b.side === 'in' && Math.abs(b.x - dx) < 1.0 && b.z > .4) {
+      b.vz -= g * P.areaGain * (b.z > 1.0 ? 1 : .5);
+      b.squash = Math.min(1, (b.squash || 0) + g * .25);
+    }
+  }
+  Cam.shake = Math.min(.06, Cam.shake + g * .012);
+}
+function pushQuip() {
+  const load = loadPct(countAboard()); let pool = PUSH_QUIPS[0].t;
+  for (const q of PUSH_QUIPS) if (load >= q.min) pool = q.t;
+  return pool[Math.floor(rand() * pool.length)];
+}
+// Top view: grab the people under the finger and let them glide after it (they bunch up = squeeze).
+const Grab = {
+  list: [], tx: 0, tz: 0, active: false,
+  start(w) {
+    const H = CFG.hand; this.list = [];
+    for (const b of Sim.bodies) {
+      const d = Math.hypot(b.x - w.x, b.z - w.z);
+      if (d < H.grabR) this.list.push({ b, ox: (b.x - w.x) * .6, oz: (b.z - w.z) * .6 });
+    }
+    this.tx = w.x; this.tz = w.z; this.active = this.list.length > 0;
+  },
+  move(w) { this.tx = w.x; this.tz = w.z; },
+  end() { for (const g of this.list) if (g.b.guided) g.b.guided = false; this.list = []; this.active = false; },
+  update() {
+    if (!this.active) return;
+    const H = CFG.hand;
+    for (const g of this.list) {
+      const b = g.b, G = H.guide, entering = b.state === 'boarding' || b.state === 'pushing';
+      if (entering && b.side === 'out') {                                                   // platform -> car: stick to the finger, funnel into the doorway
+        b.guided = true;
+        const dx = CFG.car.doorXs[b.door];
+        let tx = this.tx + g.ox * .5, tz = this.tz + g.oz * .5;
+        if (Math.abs(b.x - dx) < G.range + .6 && this.tz < CFG.car.wallOut + .8) tx += (dx - tx) * clamp(G.assist * .2, 0, 1);   // finger aimed inward: slide to the door center
+        const tvx = clamp((tx - b.x) * G.pull, -H.maxSpeed, H.maxSpeed), tvz = clamp((tz - b.z) * G.pull, -H.maxSpeed, H.maxSpeed);
+        b.vx += (tvx - b.vx) * .85; b.vz += (tvz - b.vz) * .85;
+        b.squash = Math.max(b.squash || 0, .15);
+        continue;
+      }
+      if (b.guided) { b.guided = false; if (entering && b.side === 'in') { b.squash = 1; UI.quip('+1'); } }   // just got pulled inside
+      const tvx = clamp((this.tx + g.ox - b.x) * H.follow, -H.maxSpeed, H.maxSpeed);
+      const tvz = clamp((this.tz + g.oz - b.z) * H.follow, -H.maxSpeed, H.maxSpeed);
+      b.vx += (tvx - b.vx) * H.grip; b.vz += (tvz - b.vz) * H.grip;
+      b.squash = Math.max(b.squash || 0, clamp(b.pAcc * 1.2, 0, 1));
+    }
+    handRing.position.set(this.tx, .03, this.tz); handRing.material.opacity = .6;
+  }
+};
+// Top view quick tap: poke the crowd away from the finger to open a gap.
+function tapPulse(w) {
+  const H = CFG.hand;
+  for (const b of Sim.bodies) {
+    const dx = b.x - w.x, dz = b.z - w.z, d = Math.hypot(dx, dz);
+    if (d < H.tapR && d > 1e-3) {
+      const k = H.tapKick * (1 - d / H.tapR);
+      b.vx += dx / d * k; b.vz += dz / d * k; b.squash = Math.min(1, (b.squash || 0) + .6);
+    }
+  }
+  handRing.position.set(w.x, .03, w.z); handRing.material.opacity = .8;
+  Cam.shake = Math.min(.05, Cam.shake + .02);
+}
+
+// ---------- doors ----------
+function setDoors(open, only = -1) {
+  let opened = 0, closed = 0;
+  for (let i = 0; i < Game.doorTarget.length; i++) {
+    const t = open && (only < 0 || only === i) ? 1 : 0;
+    if (t > Game.doorTarget[i]) opened++; else if (t < Game.doorTarget[i]) closed++;
+    Game.doorTarget[i] = t;
+  }
+  if (opened) Sound.playSfx('doorOpen');
+  if (closed) Sound.playSfx('doorClose');
+}
+function updateDoors(dt) {
+  const sp = dt / CFG.timing.doorAnim;
+  for (let i = 0; i < Sim.doorOpen.length; i++) {
+    const t = Game.doorTarget[i]; let v = Sim.doorOpen[i];
+    v = v < t ? Math.min(t, v + sp) : Math.max(t, v - sp); Sim.doorOpen[i] = v;
+    const e = easeIO(v);
+    for (const leaf of CAR.leaves[i]) leaf.g.position.x = lerp(leaf.closed, leaf.open, e);
+  }
+}
+
+// ---------- delay (single entry point) ----------
+function addDelay(sec) { Game.delay += sec; Game.stationDelay += sec; }
+
+// ---------- door jam: a closing door bounces once if someone is in the doorway ----------
+function closeDoorsWithJam(open, only = -1) {
+  const prev = Game.doorTarget.slice();
+  setDoors(open, only);
+  Game.jamExtra = 0;
+  const C = CFG.car, jammed = [];
+  for (let i = 0; i < prev.length; i++) {
+    if (!(prev[i] === 1 && Game.doorTarget[i] === 0)) continue;
+    const dx = C.doorXs[i];
+    if (Sim.bodies.some(b => Math.abs(b.x - dx) < C.doorHalf && b.z > C.wallIn - .05 && b.z < C.wallOut + .15)) jammed.push(i);
+  }
+  if (!jammed.length) return;
+  Game.jamSeq = [{ t: .35, open: true, doors: jammed }, { t: .85, open: false, doors: jammed }];
+  Game.jamClock = 0; Game.jamExtra = CFG.delay.jamExtra;
+  addDelay(CFG.delay.jam);
+  Sound.announce(ANNOUNCE.noRushing);
+  UI.quip('はさまり！');
+}
+function updateJam(dt) {
+  if (!Game.jamSeq.length) return;
+  Game.jamClock += dt;
+  while (Game.jamSeq.length && Game.jamSeq[0].t <= Game.jamClock) {
+    const s = Game.jamSeq.shift();
+    for (const i of s.doors) Game.doorTarget[i] = s.open ? 1 : 0;
+    Sound.playSfx(s.open ? 'doorOpen' : 'doorClose');
+  }
+}
+
+// ---------- alighting passengers ----------
+let ALIGHT_MAT = null, ALIGHT_RING_MAT = null, ALIGHT_RING_GEO = null;
+function addAlightMark(b) {
+  if (!ALIGHT_MAT) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const g = cv.getContext('2d');
+    g.fillStyle = CFG.lineColor; g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 6; g.stroke();
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '900 44px "Noto Sans JP","Hiragino Sans",sans-serif'; g.fillText('↓降', 64, 54);
+    g.font = '700 26px "Barlow Condensed","Arial Narrow",sans-serif'; g.fillText('OFF', 64, 92);
+    ALIGHT_MAT = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true });
+  }
+  const s = new THREE.Sprite(ALIGHT_MAT);
+  s.scale.set(.62, .62, 1); s.position.set(0, 2.2, 0); s.renderOrder = 10;
+  b.mesh.add(s); b.mark = s;
+  // glowing ring at their feet: easy to spot from the top view
+  if (!ALIGHT_RING_MAT) {
+    ALIGHT_RING_GEO = new THREE.RingGeometry(.3, .42, 32);
+    ALIGHT_RING_MAT = new THREE.MeshBasicMaterial({ color: CFG.lineColor, transparent: true, opacity: .6, depthWrite: false, side: THREE.DoubleSide });
+  }
+  const r = new THREE.Mesh(ALIGHT_RING_GEO, ALIGHT_RING_MAT);
+  r.rotation.x = -Math.PI / 2; r.position.y = .03; r.renderOrder = 9;
+  b.mesh.add(r); b.mring = r;
+}
+function removeAlightMark(b) {
+  if (b.mark) { b.mesh.remove(b.mark); b.mark = null; }
+  if (b.mring) { b.mesh.remove(b.mring); b.mring = null; }
+}
+// "おりまーす！" + English, in the passenger's own voice gender
+function shoutAlight(b) {
+  const ap = People.variants[b.mesh.userData.v], sex = ap && ap.female ? 'f' : 'm';
+  const jp = ALIGHT_SHOUTS.jp[Math.floor(rand() * ALIGHT_SHOUTS.jp.length)];
+  const en = ALIGHT_SHOUTS.en[Math.floor(rand() * ALIGHT_SHOUTS.en.length)];
+  Sound.shout(jp, 'ja-JP', sex); Sound.shout(en, 'en-US', sex);
+  UI.quip(jp);
+}
+function startAlighting(n) {
+  const C = CFG.car;
+  const markOff = b => { b.state = 'alighting'; b.wantsOff = true; b.shoutT = .3 + used * .8; addAlightMark(b); used++; };
+  // people announced for this station ("次降") get off first
+  let used = 0;
+  for (const b of Sim.bodies) {
+    if (!b.nextAlight) continue;
+    b.nextAlight = false; removeNextMark(b);
+    if (used < n && b.state === 'inside' && b.side === 'in' && !b.stayOn) markOff(b);
+  }
+  const cand = Sim.bodies.filter(b => b.state === 'inside' && b.side === 'in' && !b.special && !b.stayOn && !b.drunk)
+    .map(b => ({ b, k: Math.abs(b.x - C.doorXs[nearestDoor(b.x)]) + (C.wallIn - b.z) * .5 + rand() * 1.2 }))
+    .sort((a, c) => c.k - a.k);
+  for (let i = 0; used < n && i < cand.length; i++) markOff(cand[i].b);
+}
+// ---------- next-station alighting preview: mark who gets off next, so the player can stage them by a door ----------
+let NEXT_MAT = null;
+function addNextMark(b) {
+  if (!NEXT_MAT) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#ffffff'; g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = CFG.lineColor; g.lineWidth = 7; g.stroke();
+    g.fillStyle = CFG.lineColor; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = '900 42px "Noto Sans JP","Hiragino Sans",sans-serif'; g.fillText('次降', 64, 68);
+    NEXT_MAT = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true });
+  }
+  const s = new THREE.Sprite(NEXT_MAT);
+  s.scale.set(.42, .42, 1); s.position.set(0, 2.05, 0); s.renderOrder = 10;
+  b.mesh.add(s); b.nmark = s;
+}
+function removeNextMark(b) { if (b.nmark) { b.mesh.remove(b.nmark); b.nmark = null; } }
+function markNextAlight(n) {
+  if (n <= 0) return;
+  const C = CFG.car;
+  const cand = Sim.bodies.filter(b => b.state === 'inside' && b.side === 'in' && !b.special && !b.stubborn && !b.nextAlight && !b.stayOn && !b.drunk)
+    .map(b => ({ b, k: Math.abs(b.x - C.doorXs[nearestDoor(b.x)]) + (C.wallIn - b.z) * .5 + rand() * 1.2 }))
+    .sort((a, c) => c.k - a.k);
+  for (let i = 0; i < Math.min(n, cand.length); i++) { const b = cand[i].b; b.nextAlight = true; addNextMark(b); }
+}
+// ---------- in-car announcement (limited tokens per run) ----------
+function usePA() {
+  if (!['board', 'pushPrep', 'push'].includes(Game.phase) || Game.paLeft <= 0 || Game.paT > 0) return;
+  Game.paLeft--; Game.paT = CFG.pa.dur;
+  Sound.announce(ANNOUNCE.moveIn);
+  UI.quip('奥へお詰めください');
+  clearStubborn();
+}
+// ---------- crowd gate for the side-view push ----------
+function queueLeft() { return Game.queues.reduce((s, q) => s + queueSize(q), 0); }
+function crowdedForPush() { const G = CFG.pushGate; return loadPct(countAboard()) >= G.load || queueLeft() >= G.queue; }
+function pushLikely() { const G = CFG.pushGate; return loadPct(countAboard()) >= G.load * G.warn; }
+// top view: which door's platform area was tapped (-1 if none)
+function doorAtPlatform(w) {
+  const C = CFG.car;
+  if (!(w.z > C.wallOut + .1 && w.z < 3.6)) return -1;
+  for (let i = 0; i < C.doorXs.length; i++) if (Math.abs(w.x - C.doorXs[i]) < 1.0) return i;
+  return -1;
+}
+function leaveTrain(b) {
+  if (b.wantsOff) { b.wantsOff = false; Game.alightOk++; UI.quip('降車OK +' + CFG.score.alightOk); }
+  removeAlightMark(b);
+  strandBody(b, 0);
+  const dir = rand() < .5 ? -1 : 1;
+  b.mesh.rotation.set(0, dir > 0 ? Math.PI / 2 : -Math.PI / 2, 0);
+  Game.leavers.push({ m: b.mesh, dir, t: CFG.alight.leaveTime });
+}
+function finishAlighting() {
+  let missed = 0;
+  for (const b of [...Sim.bodies]) {
+    if (b.state !== 'alighting') continue;
+    if (b.side === 'out') leaveTrain(b);
+    else {
+      b.state = 'inside'; b.home = nearestDoor(b.x); removeAlightMark(b); missed++;
+      if (b.wantsOff) { b.wantsOff = false; Game.alightMiss++; }
+      b.stayOn = true;                               // missed their stop: rides on, won't get off at the next station
+    }
+  }
+  Game.stationMissed = missed; Game.missedJudged = true;
+  if (missed) { addDelay(missed * CFG.delay.missed); UI.quip('乗り過ごし ×' + missed); }
+}
+function updateAlighting(dt) {
+  // pulse the alighting sign / ring, and let stuck passengers keep shouting while the doors are open
+  const pulse = 1 + Math.sin(Game.pt * 8) * .15, crowdedNow = loadPct(countAboard()) >= CFG.alight.shoutLoad;
+  if (ALIGHT_RING_MAT) ALIGHT_RING_MAT.opacity = .45 + .3 * Math.sin(Game.pt * 8);
+  for (const b of Sim.bodies) {
+    if (b.mark) b.mark.scale.set(.62 * pulse, .62 * pulse, 1);
+    if (b.wantsOff && b.state === 'alighting' && b.side === 'in' && Game.phase === 'board' && (crowdedNow || b.ps >= CFG.alight.shoutPs)) {
+      b.shoutT = (b.shoutT == null ? 0 : b.shoutT) - dt;
+      if (b.shoutT <= 0) { b.shoutT = CFG.alight.shoutEvery; shoutAlight(b); }
+    }
+  }
+  for (let i = Sim.bodies.length - 1; i >= 0; i--) {
+    const b = Sim.bodies[i];
+    if (b.state === 'alighting' && b.side === 'out' && b.z > CFG.alight.exitZ) leaveTrain(b);
+  }
+  for (let i = Game.leavers.length - 1; i >= 0; i--) {
+    const L = Game.leavers[i]; L.t -= dt;
+    L.m.position.x += L.dir * CFG.alight.walk * dt;
+    L.m.position.z += (3.6 - L.m.position.z) * Math.min(1, dt * 2);
+    if (L.t <= 0) { if (L.m.parent) L.m.parent.remove(L.m); Game.leavers.splice(i, 1); }
+  }
+}
+
+// ---------- drunk passenger: others keep away; drag him out of an open door to remove ----------
+let DRUNK_MAT = null, DRUNK_RING_MAT = null, DRUNK_RING_GEO = null, DRUNK_BODY_MAT = null;
+function spawnDrunk() {
+  const cand = Sim.bodies.filter(b => b.state === 'inside' && b.side === 'in' && !b.special && !b.stubborn && !b.nextAlight && !b.wantsOff);
+  if (!cand.length) return;
+  const b = cand[Math.floor(rand() * cand.length)];
+  b.drunk = true; b.r *= CFG.drunk.rMul; Game.drunk = b; Game.drunkT = 0;
+  if (!DRUNK_BODY_MAT) { DRUNK_BODY_MAT = People.mat.clone(); DRUNK_BODY_MAT.emissive = new THREE.Color('#ff2020'); DRUNK_BODY_MAT.emissiveIntensity = .5; }
+  b.mesh.material = DRUNK_BODY_MAT;
+  Sound.playSfx('alert');
+  if (!DRUNK_MAT) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#c62828'; g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 6; g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+    g.font = '50px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif'; g.fillText('🍺', 64, 54);
+    g.font = '700 24px "Barlow Condensed","Arial Narrow",sans-serif'; g.fillText('DRUNK', 64, 98);
+    DRUNK_MAT = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true });
+    DRUNK_RING_GEO = new THREE.CircleGeometry(CFG.drunk.avoidR, 48);
+    DRUNK_RING_MAT = new THREE.MeshBasicMaterial({ color: '#e53935', transparent: true, opacity: .35, depthWrite: false, side: THREE.DoubleSide });
+  }
+  const s = new THREE.Sprite(DRUNK_MAT);
+  s.scale.set(1, 1, 1); s.position.set(0, 2.5, 0); s.renderOrder = 10;
+  b.mesh.add(s); b.dmark = s;
+  const r = new THREE.Mesh(DRUNK_RING_GEO, DRUNK_RING_MAT);
+  r.rotation.x = -Math.PI / 2; r.position.y = .03; r.renderOrder = 9;
+  b.mesh.add(r); b.dring = r;
+}
+function removeDrunkMark(b) {
+  b.mesh.material = People.mat;
+  if (b.dmark) { b.mesh.remove(b.dmark); b.dmark = null; }
+  if (b.dring) { b.mesh.remove(b.dring); b.dring = null; }
+}
+function updateDrunk(dt) {
+  const b = Game.drunk;
+  $('drunkBar').classList.toggle('hidden', !b || !['board', 'travel', 'arrive', 'pushPrep', 'push', 'finalClose'].includes(Game.phase));
+  if (!b) return;
+  if (!Sim.bodies.includes(b)) { removeDrunkMark(b); Game.drunk = null; Game.drunkOut++; return; }   // left on the platform by a closing door
+  const k = 1 + Math.sin(Game.pt * 7) * .15;
+  if (b.dmark) b.dmark.scale.set(1 * k, 1 * k, 1);
+  if (DRUNK_RING_MAT) DRUNK_RING_MAT.opacity = .3 + .2 * Math.sin(Game.pt * 7);
+  People.setExpr(b.mesh, 2);
+  b.squash = Math.max(b.squash || 0, .25 + .2 * Math.sin(Game.pt * 5));
+  if (b.side === 'out' && b.z > CFG.car.wallOut + .35) {                       // dragged out onto the platform
+    removeDrunkMark(b); b.drunk = false; Game.drunk = null; Game.drunkOut++;
+    leaveTrain(b); UI.quip('酔っ払い排除！ +' + CFG.drunk.bonus);
+    return;
+  }
+  if (['board', 'travel', 'arrive', 'pushPrep', 'push'].includes(Game.phase)) {   // alternate JP / EN call-outs
+    Game.drunkT -= dt;
+    if (Game.drunkT <= 0) {
+      Game.drunkT = CFG.drunk.callEvery; Game.drunkCall = !Game.drunkCall;
+      UI.quip(Game.drunkCall ? '酔っ払い！排除！' : 'Drunk aboard! Get him out!');
+    }
+  }
+}
+
+// ---------- priority passengers (guide dog / wheelchair / stroller) ----------
+// Board only when the doorway area is clear: squeeze the crowd away, or drag someone out to give up their place.
+const SPECIAL_GEO = {}, SPECIAL_MARK = {};
+function specialPropGeo(type) {
+  if (SPECIAL_GEO[type]) return SPECIAL_GEO[type];
+  const B = partsBuilder();
+  const tube = (a, b, r, color) => {
+    const d = new THREE.Vector3().subVectors(b, a), len = d.length();
+    const q = new THREE.Quaternion().setFromUnitVectors(_UP, d.normalize());
+    B.add(new THREE.CylinderGeometry(r, r, len, 8, 1), new THREE.Matrix4().compose(a.clone().add(b).multiplyScalar(.5), q, V3(1, 1, 1)), color);
+  };
+  if (type === 'dog') {
+    const Y = '#d8b46e', x = -.42;
+    B.box(.2, .2, .5, x, .42, .05, Y);
+    B.box(.15, .16, .18, x, .58, .36, Y);
+    B.box(.09, .08, .12, x, .53, .49, shade(Y, -.08));
+    B.box(.04, .03, .03, x, .56, .555, '#1a1a1a');
+    for (const s of [-1, 1]) {
+      B.box(.04, .11, .07, x + s * .085, .6, .32, shade(Y, -.15));
+      for (const e of [-1, 1]) B.box(.06, .33, .06, x + s * .065, .165, .05 + e * .17, Y);
+    }
+    B.box(.04, .04, .22, x, .5, -.26, Y, .6);
+    B.box(.22, .06, .2, x, .5, .1, '#f4f4f0');
+    tube(V3(x, .53, .12), V3(-.25, .8, .06), .015, '#f4f4f0');
+  } else if (type === 'wheelchair') {
+    const F = '#9aa0a7', S = '#1f2328', W = '#2a2d33';
+    B.box(.46, .04, .44, 0, .41, .1, S);
+    B.box(.44, .4, .04, 0, .66, -.15, S);
+    for (const s of [-1, 1]) {
+      B.cylX(.03, .3, s * .28, .3, -.02, W, 20);
+      B.cylX(.05, .05, s * .28, .3, -.02, F, 10);
+      B.cylX(.03, .06, s * .2, .06, .4, W, 10);
+      tube(V3(s * .23, .41, .3), V3(s * .2, .1, .4), .015, F);
+      tube(V3(s * .23, .4, -.15), V3(s * .23, .86, -.17), .015, F);
+      B.box(.04, .04, .36, s * .25, .6, .08, F);
+    }
+    B.box(.36, .03, .14, 0, .02, .5, F);
+  } else {
+    const F = '#2b2d31', C = '#6fa3c9';
+    B.box(.42, .26, .58, 0, .62, .72, C);
+    B.box(.44, .06, .6, 0, .76, .72, shade(C, -.12));
+    B.box(.44, .24, .22, 0, .88, .92, shade(C, -.2));
+    B.cylX(.5, .018, 0, .98, .3, F);
+    for (const s of [-1, 1]) {
+      tube(V3(s * .22, .98, .3), V3(s * .2, .09, .45), .014, F);
+      tube(V3(s * .2, .5, .52), V3(s * .2, .09, .98), .014, F);
+      B.cylX(.03, .09, s * .2, .09, .45, F, 12);
+      B.cylX(.03, .07, s * .2, .07, .98, F, 12);
+    }
+  }
+  SPECIAL_GEO[type] = mergeParts(B.P, false);
+  return SPECIAL_GEO[type];
+}
+function specialMark(type) {
+  if (!SPECIAL_MARK[type]) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#2f6fd6'; g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 6; g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+    g.font = '64px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
+    g.fillText(SPECIALS[type].icon, 64, 70);
+    SPECIAL_MARK[type] = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true });
+  }
+  const s = new THREE.Sprite(SPECIAL_MARK[type]);
+  s.scale.set(.46, .46, 1); s.position.set(0, SPECIALS[type].markY, 0); s.renderOrder = 10;
+  return s;
+}
+function dropZone(s) { if (s.zone) { trainRoot.remove(s.zone); s.zone.geometry.dispose(); s.zone.material.dispose(); s.zone = null; } }
+function dropMark(s) { if (s.mark) { if (s.mark.parent) s.mark.parent.remove(s.mark); s.mark = null; } }
+function clearSpecials() { for (const s of Game.specials) dropZone(s); Game.specials = []; }
+function spawnSpecials(st) {
+  const v = (st.special || 0) + ((Game.events[Game.stageIdx] || {}).specialAdd || 0), n = Math.floor(v) + (evRand() < v % 1 ? 1 : 0);
+  if (n <= 0) return;
+  const C = CFG.car, S = CFG.special, types = Object.keys(SPECIALS);
+  const doors = C.doorXs.map((_, i) => i).sort(() => evRand() - .5);
+  for (let i = 0; i < Math.min(n, doors.length); i++) {
+    const type = types[Math.floor(evRand() * types.length)], door = doors[i], dx = C.doorXs[door];
+    const m = People.mesh(People.randomVariant(), SPECIALS[type].pose);
+    const prop = new THREE.Mesh(specialPropGeo(type), MATS.car); prop.castShadow = true; m.add(prop);
+    const mark = specialMark(type); m.add(mark);
+    m.position.set(dx, 0, 2.15); m.rotation.y = Math.PI; PLATFORM.group.add(m);
+    const depth = C.wallIn - S.roomZ0;
+    const zone = new THREE.Mesh(new THREE.PlaneGeometry(S.roomX * 2, depth),
+      new THREE.MeshBasicMaterial({ color: '#2f6fd6', transparent: true, opacity: .2, depthWrite: false }));
+    zone.rotation.x = -Math.PI / 2; zone.position.set(dx, .012, S.roomZ0 + depth / 2); trainRoot.add(zone);
+    Game.specials.push({ type, door, mesh: m, mark, zone, state: 'wait', body: null });
+    Game.specialTotal++;
+  }
+}
+// true while a priority passenger is still outside this door (its regular queue waits)
+function specialWaiting(di) {
+  return Game.specials.some(s => s.door === di && (s.state === 'wait' || (s.state === 'boarding' && s.body && s.body.side === 'out')));
+}
+function specialRoom(s) {
+  const S = CFG.special, dx = CFG.car.doorXs[s.door]; let n = 0;
+  for (const b of Sim.bodies) {
+    if (b === s.body) continue;
+    if (b.state === 'alighting' && Math.abs(b.x - dx) < 1.0 && b.z > .4) return false;
+    if (b.side === 'in' && Math.abs(b.x - dx) < S.roomX && b.z > S.roomZ0) n++;
+  }
+  return n <= S.roomMax;
+}
+function updateSpecials(dt) {
+  if (!Game.specials.length) return;
+  const pulse = .22 + Math.sin(Game.pt * 6) * .1;
+  // someone dragged out of a door where a priority passenger waits gives up their place and leaves
+  for (const b of Sim.bodies) if (b.state === 'inside' && !b.special && !b.drunk && b.side === 'out') {
+    const di = nearestDoor(b.x);
+    if (Game.specials.some(s => s.state === 'wait' && s.door === di)) { b.state = 'alighting'; addAlightMark(b); UI.quip(SPECIAL_QUIPS.yield); }
+  }
+  for (const s of Game.specials) {
+    if (s.state === 'wait') {
+      const ok = Sim.doorOpen[s.door] > .9 && specialRoom(s);
+      if (s.zone) { s.zone.material.color.set(ok ? '#3fbf6a' : '#2f6fd6'); s.zone.material.opacity = pulse; }
+      if (ok) {
+        s.body = boardFromPlatform(s.mesh, 'boarding', s.door);
+        s.body.r = SPECIALS[s.type].r; s.body.special = s.type; s.state = 'boarding';
+      }
+    } else if (s.state === 'boarding') {
+      if (s.zone) s.zone.material.opacity = pulse;
+      if (s.body.state === 'inside') { s.state = 'done'; dropZone(s); dropMark(s); Game.specialBoarded++; UI.bump(SPECIAL_QUIPS.boarded); }
+    }
+  }
+}
+// boarding time is over: whoever is still outside is left behind (delay)
+function resolveSpecials() {
+  let left = 0;
+  for (const s of Game.specials) {
+    if (s.state === 'wait') { People.setExpr(s.mesh, 1); left++; }
+    else if (s.state === 'boarding') {
+      if (s.body.side === 'out') { strandBody(s.body, 1); left++; }
+      else { dropZone(s); dropMark(s); s.state = 'done'; Game.specialBoarded++; continue; }
+    } else continue;
+    dropZone(s); s.state = 'left';
+  }
+  Game.stationLeft = left;
+  if (left) { addDelay(left * CFG.special.leftDelay); UI.quip(SPECIAL_QUIPS.left + ' ×' + left); }
+}
+
+// ---------- door-standers: hold a spot by the door and slow boarding (drag them inward to clear) ----------
+let STUBBORN_MAT = null;
+function addStubbornMark(b) {
+  if (!STUBBORN_MAT) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#f2c94c'; g.beginPath(); g.arc(64, 64, 58, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#1e2024'; g.lineWidth = 6; g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#1e2024';
+    g.font = '60px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif';
+    g.fillText('✋', 64, 70);
+    STUBBORN_MAT = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true });
+  }
+  const s = new THREE.Sprite(STUBBORN_MAT);
+  s.scale.set(.4, .4, 1); s.position.set(0, 2.05, 0); s.renderOrder = 10;
+  b.mesh.add(s); b.smark = s;
+}
+function releaseStubborn(b, quip) {
+  if (b.smark) { b.mesh.remove(b.smark); b.smark = null; }
+  b.stubborn = null; b.home = nearestDoor(b.x);
+  if (quip) UI.quip(STUBBORN_QUIP);
+}
+function clearStubborn() { for (const b of Sim.bodies) if (b.stubborn) releaseStubborn(b, false); }
+function assignStubborn(n) {
+  if (n <= 0) return;
+  const C = CFG.car, S = CFG.stubborn;
+  const doors = C.doorXs.map((_, i) => i).sort(() => evRand() - .5);   // doors first: fixed order for today's timetable
+  const cand = Sim.bodies.filter(b => b.state === 'inside' && b.side === 'in' && !b.special && !b.stubborn && !b.drunk).sort(() => evRand() - .5);
+  for (let i = 0; i < Math.min(n, cand.length, doors.length); i++) {
+    const b = cand[i], dx = C.doorXs[doors[i]];
+    b.stubborn = { door: doors[i], x: dx + (rand() < .5 ? -1 : 1) * S.offsetX, z: S.z, hold: false };
+    b.face = (rand() - .5) * .4; addStubbornMark(b);
+  }
+}
+// true while someone is holding a spot at this door (boarding there gets slower, not blocked)
+function stubbornAt(di) { return Sim.bodies.some(b => b.stubborn && b.stubborn.hold && b.stubborn.door === di); }
+function updateStubborn() {
+  const S = CFG.stubborn;
+  for (const b of Sim.bodies) {
+    if (!b.stubborn) continue;
+    if (b.state !== 'inside' || b.side !== 'in') { releaseStubborn(b, false); continue; }
+    const d = Math.hypot(b.stubborn.x - b.x, b.stubborn.z - b.z);
+    if (!b.stubborn.hold) { if (d < S.holdR) b.stubborn.hold = true; }
+    else if (d > S.releaseDist) releaseStubborn(b, true);
+  }
+}
+
+// ---------- people at their limit shove back ----------
+function pushBack(src) {
+  const P = CFG.pushBack;
+  for (const b of Sim.bodies) {
+    if (b === src) continue;
+    const dx = b.x - src.x, dz = b.z - src.z, d = Math.hypot(dx, dz);
+    if (d < P.radius && d > 1e-3) {
+      const k = P.kick * (1 - d / P.radius);
+      b.vx += dx / d * k; b.vz += dz / d * k; b.squash = Math.min(1, (b.squash || 0) + .5);
+    }
+  }
+  src.squash = 1;
+  UI.quip(PUSHBACK_QUIPS[Math.floor(rand() * PUSHBACK_QUIPS.length)]);
+  addDelay(CFG.delay.pushBack);
+  Cam.shake = Math.min(.05, Cam.shake + .015);
+}
+
+// ---------- platform motion (train arriving / leaving) ----------
+function setPlatformX(x, dt) {
+  const v = (x - Game.platformX) / Math.max(dt, 1e-4);
+  Game.platformX = x; PLATFORM.group.position.x = x;
+  GROUND.tex.offset.x -= v * dt / 2.4;
+  Game.platV = v;
+}
+
+/* ---------- PHASES: one place for flow & future audio hooks ---------- */
+function setPhase(name) { Game.phase = name; Game.pt = 0; const p = PHASES[name]; if (p.enter) p.enter(); }
+const PHASES = {
+  title: {
+    enter() { UI.showHud(false); UI.hideResult(); UI.showTitle(Game.saved.bestScore, Game.saved.bestStars); camGo('title', 1.2); },
+    update() {}
+  },
+  intro: {
+    enter() { UI.hideTitle(); UI.hideResult(); resetRun(); UI.showHud(true); camGo('top', CFG.timing.camTween);
+      UI.setStation(STAGES[0].route); UI.setTimer(1, false); },
+    update(dt) {
+      if (Game.pt > CFG.timing.camTween * .6 && Game.doorTarget[0] === 0) setDoors(true);
+      if (Game.pt > CFG.timing.camTween + .2) setPhase('board');
+    }
+  },
+  board: {
+    enter() {
+      const st = STAGES[Game.stageIdx], cut = Game.carryDelay;
+      Game.timeLeft = Game.timeMax = Math.max(CFG.delay.minBoard, st.time - cut + ((Game.events[Game.stageIdx] || {}).timeAdd || 0)); Game.spawnT = [0, .2, .1, .3];
+      Game.carryDelay = 0; Game.stationDelay = 0; Game.stationStart = countAboard();
+      startAlighting(st.alight || 0);
+      assignStubborn(st.stubborn || 0);
+      if (!Game.drunk && Game.stageIdx >= CFG.drunk.fromStage && rand() < CFG.drunk.chance) spawnDrunk();
+      Game.stationMissed = 0; Game.stationLeft = 0;
+      if (cut > 0) UI.quip('停車 -' + cut.toFixed(1) + 's');
+      Game.pushDoor = st.push.door;
+      hideForecast(); Game.rushWarned = false; Game.chimed = false;
+      const icons = Game.specials.map(s => SPECIALS[s.type].icon).join(' ');
+      const r = ROUTE[st.route], ev = Game.events[Game.stageIdx];
+      if (ev) UI.banner(ev.icon + ' ' + ev.jp, r.jp + '  ' + ev.en, 2.4, true);   // station event
+      else UI.banner(r.jp, r.en + (icons ? '  ' + icons : ''), 1.6);
+      if (Game.stageIdx === 0) { UI.hint('hintSwipe', true); Game.hintT = 3.2; }
+      if (!Game.guideBoard) { Game.guideBoard = true; setTimeout(() => UI.banner('押し込め！', '客をなぞって車内へ乗せて詰めろ', 2.4), 1700); }   // first run only
+    },
+    update(dt) {
+      const st = STAGES[Game.stageIdx];
+      Game.timeLeft -= dt; UI.setTimer(Game.timeLeft / Game.timeMax, Game.timeLeft < 3);
+      if (Game.hintT > 0) { Game.hintT -= dt; if (Game.hintT <= 0) UI.hint('hintSwipe', false); }
+      if (Input.pushAccum > 0) { applyPush(Input.pushAccum); Input.pushAccum = 0; }
+      updateSpecials(dt);
+      updateStubborn();
+      if (!Game.doorHinted && pushLikely()) { Game.doorHinted = true; UI.quip('▲ ホームをタップで押し込みドア変更'); }
+      if (!Game.rushWarned && Game.timeLeft <= CFG.rushWarn.time && pushLikely()) {   // announce the rush door so the player can make room
+        Game.rushWarned = true;
+        UI.banner('駆け込み注意！', 'Rush incoming - make room!', 2.2, true);
+      }
+      for (const q of Game.queues) {
+        Game.spawnT[q.door] -= dt;
+        if (Game.spawnT[q.door] > 0 || !queueSize(q)) continue;
+        if (specialWaiting(q.door)) { Game.spawnT[q.door] = .12; continue; }
+        if (doorBlocked(q.door)) { Game.spawnT[q.door] = .12; continue; }
+        const m = takeFromQueue(q); if (m) boardFromPlatform(m, 'boarding', q.door);
+        Game.spawnT[q.door] = st.spawnEvery * (.8 + rand() * .4) * (stubbornAt(q.door) ? CFG.stubborn.slow : 1);
+      }
+      if (!Game.chimed && Game.timeLeft <= CFG.chime.at) { Game.chimed = true; Sound.playSfx('chime'); }   // departure chime before "doors closing"
+      if (Game.timeLeft <= 3 && Game.timeLeft + dt > 3) { UI.banner('ドアが閉まります', 'Doors closing', 2.2, true); Sound.announce(ANNOUNCE.doorsClosing); Sound.playSfx('buzzer'); }
+      if (Game.timeLeft <= 0) {
+        if (crowdedForPush()) setPhase('pushPrep');          // crowded: switch to the side view and shove
+        else { finishAlighting(); clearStubborn(); resolveSpecials(); setPhase('finalClose'); }   // not crowded: just close up
+      }
+    }
+  },
+  closing: {
+    enter() { closeDoorsWithJam(false); UI.setTimer(0, false); UI.hint('hintSwipe', false); },
+    update() {
+      if (Game.pt > CFG.timing.doorAnim + .15 + Game.jamExtra) {
+        for (const b of [...Sim.bodies]) if (b.side === 'out' && b.state !== 'alighting') strandBody(b, 1);
+        for (const b of [...Sim.bodies]) if (b.state === 'alighting' && b.side === 'out') leaveTrain(b);
+        setPhase('travel');
+      }
+    }
+  },
+  travel: {
+    enter() {
+      const next = STAGES[Math.min(Game.stageIdx + 1, STAGES.length - 1)].route;
+      camGo('top', 1.0);
+      if (Game.stageIdx + 1 < STAGES.length) showForecast(Game.stageIdx + 1);   // next stop: crowd forecast per door
+      const na = Sim.bodies.filter(b => b.nextAlight).length;
+      const nev = Game.events[Game.stageIdx + 1];
+      if (!Game.guideTravel) { Game.guideTravel = true; setTimeout(() => UI.banner('端に寄せろ！', '混むドアの前を空けて、降りる客はドアの近くへ', 3, true), 2500); }   // first ride only
+      UI.banner('次は ' + ROUTE[next].jp, 'Next ' + ROUTE[next].en + (na ? '  降×' + na : '') + (nev ? '  ' + nev.icon + nev.jp : ''), 2.4);
+      Sound.playSfx('horn');
+    },
+    update(dt) {
+      const T = CFG.timing.travel, s = Math.min(1, Game.pt / T), D = CFG.travelDist;
+      setPlatformX(-D * s * s, dt);
+      UI.setTimer(1 - s, false);                       // remaining time to get ready for the next stop
+      Sim.inertiaX = s < 1 ? -2 * D / (T * T) * CFG.inertiaScale : 0;
+      if (s >= 1) {
+        Game.stageIdx++;
+        setupStation(Game.stageIdx); setPhase('arrive');
+      }
+    }
+  },
+  arrive: {
+    enter() { UI.setStation(STAGES[Game.stageIdx].route); UI.setTimer(1, false); },
+    update(dt) {
+      const T = CFG.timing.arrive, s = Math.min(1, Game.pt / T), D = CFG.travelDist;
+      setPlatformX(D * (1 - s) * (1 - s), dt);
+      Sim.inertiaX = s < 1 ? 2 * D / (T * T) * CFG.inertiaScale : 0;
+      if (s >= 1 && Game.doorTarget[0] === 0) setDoors(true);
+      if (Game.pt > T + CFG.timing.doorAnim * .8) setPhase('board');
+    }
+  },
+  pushPrep: {
+    enter() {
+      this.ready = false;
+      finishAlighting();
+      clearStubborn();
+      closeDoorsWithJam(true, Game.pushDoor);
+      UI.hint('hintSwipe', false); UI.setTimer(1, false);
+      camGo('side', .8);
+      UI.banner('↑ 上にスワイプで押し込め！', '人が集まったら連打で押す  Swipe up to push!', 2.4, true);
+    },
+    update(dt) {
+      if (Input.pushAccum > 0) { applyPush(Input.pushAccum); Input.pushAccum = 0; }   // shoving counts while the rushers gather, too
+      updateRush(dt);
+      if (!this.ready && Game.pt > CFG.timing.doorAnim + .15 + Game.jamExtra) {
+        this.ready = true;
+        const st = STAGES[Game.stageIdx];
+        resolveSpecials();
+        for (const b of [...Sim.bodies]) {
+          if (b.side !== 'out') continue;
+          if (b.door === Game.pushDoor && b.state === 'boarding') b.state = 'pushing';
+          else if (b.state !== 'pushing') strandBody(b, 1);
+        }
+        const q = makeQueue(Game.pushDoor, FINAL_LINES, 0, 2.0);
+        const old = Game.queues.find(oq => oq.door === Game.pushDoor);
+        let movedOthers = 0;
+        if (old) for (const l of old.lines) for (const m of l) addToQueue(q, m);
+        for (const oq of Game.queues) if (oq !== old) for (const l of oq.lines) for (const m of l) {
+          if (rand() < .5) { addToQueue(q, m); movedOthers++; }      // some run over from other doors
+        }
+        Game.queues = [q];
+        Game.rushPending = Math.max(0, st.push.crowd - movedOthers); Game.rushT = 0;
+      }
+      if (Game.pt > 1.4 + Game.jamExtra) setPhase('push');
+    }
+  },
+  push: {
+    enter() {
+      Game.timeLeft = Game.timeMax = STAGES[Game.stageIdx].push.time;
+      Game.hintT = 0;                                   // keep the push arrow visible for the whole shove
+      Game.combo = 0; Game.lastPushT = -99; Game.chimed = false;
+      UI.banner('↑ 押し込め！', 'Swipe up to push!', 1.6, true); UI.hint('hintPush', true);
+    },
+    update(dt) {
+      Game.timeLeft -= dt; UI.setTimer(Game.timeLeft / Game.timeMax, Game.timeLeft < 3);
+      if (Game.hintT > 0) { Game.hintT -= dt; if (Game.hintT <= 0) UI.hint('hintPush', false); }
+      if (Input.pushAccum > 0) { applyPush(Input.pushAccum); Input.pushAccum = 0; }
+      updateRush(dt);
+      const q = Game.queues[0];
+      const active = Sim.bodies.filter(b => b.state === 'pushing');
+      for (const b of active) if (b.side === 'in' && b.z < 1.25) {
+        b.state = 'inside'; b.home = Game.pushDoor;
+        if (b.perfect) {
+          Game.combo = Game.pt - Game.lastPushT <= CFG.combo.window ? Game.combo + 1 : 1;
+          Game.lastPushT = Game.pt; Game.maxCombo = Math.max(Game.maxCombo, Game.combo);
+          UI.bump(Game.combo >= 2 ? 'PERFECT ×' + Game.combo : 'PERFECT');
+        } else { Game.combo = 0; UI.bump(pushQuip()); }
+        Cam.shake = Math.min(.08, Cam.shake + .03);
+      }
+      const still = active.filter(b => b.state === 'pushing');
+      const PP = CFG.push, inZone = still.some(b => b.z >= PP.perfectZ0 && b.z <= PP.perfectZ1);
+      if (inZone && !Game.perfectHinted) { Game.perfectHinted = true; UI.quip('敷居で弾け！ Flick!'); }
+      perfectZone.position.x = CFG.car.doorXs[Game.pushDoor];
+      perfectZone.material.color.set(inZone ? '#ff9a2e' : '#7a4a1e'); perfectZone.material.opacity = inZone ? .55 : .25;
+      if (q && queueSize(q) && still.length < PP.maxActive && still.every(b => b.z < PP.nextZ)) {
+        const m = takeReadyFromQueue(q); if (m) boardFromPlatform(m, 'pushing', Game.pushDoor);   // only people who have reached the door
+      }
+      if (!Game.chimed && Game.timeLeft <= CFG.chime.at) { Game.chimed = true; Sound.playSfx('chime'); }   // departure chime before "doors closing"
+      if (Game.timeLeft <= 3 && Game.timeLeft + dt > 3) { UI.banner('ドアが閉まります', 'Doors closing', 2.2, true); Sound.announce(ANNOUNCE.doorsClosing); Sound.playSfx('buzzer'); }
+      if (Game.timeLeft <= 0) setPhase('finalClose');
+    }
+  },
+  finalClose: {
+    enter() { this.doneT = -1; closeDoorsWithJam(false); UI.setTimer(0, false); UI.hint('hintPush', false); Input.pushAccum = 0; },
+    update() {
+      if (this.doneT < 0 && Game.pt > CFG.timing.doorAnim + .2 + Game.jamExtra && !Game.jamSeq.length) {
+        this.doneT = Game.pt;
+        let ejected = 0;
+        for (const b of [...Sim.bodies]) if (b.side === 'out' && b.state !== 'alighting') { strandBody(b, 3); ejected++; }
+        for (const b of [...Sim.bodies]) if (b.state === 'alighting' && b.side === 'out') leaveTrain(b);
+        if (ejected) UI.quip(EJECT_QUIP + ' ×' + ejected);
+        const n = countAboard() - Game.stationStart;
+        const ok = [Game.stationMissed === 0, Game.stationLeft === 0, Game.stationDelay <= CFG.stars.delayMax], stars = ok.filter(Boolean).length;
+        Game.starTotal += stars; Game.stationStars.push(stars); Game.starJudged = true;
+        if (Game.drunk && Sim.bodies.includes(Game.drunk) && Game.drunk.side === 'in') { Game.drunkMiss++; UI.quip('酔っ払い放置 −' + CFG.drunk.penalty); }
+        if (Game.stageIdx + 1 < STAGES.length) markNextAlight(STAGES[Game.stageIdx + 1].alight || 0);   // preview who gets off next
+        UI.banner((n >= 0 ? '＋' : '') + n + '人', '★'.repeat(stars) + '☆'.repeat(3 - stars) + '  Delay +' + Game.stationDelay.toFixed(1) + 's', 1.4);
+        Game.carryDelay = Game.stationDelay;
+      }
+      if (this.doneT >= 0 && Game.pt > this.doneT + 1.2) {
+        if (Game.stageIdx + 1 < STAGES.length) { setPhase('travel'); }
+        else { Game.finalCount = countAboard(); setPhase('depart'); }
+      }
+    }
+  },
+  depart: {
+    enter() { UI.banner('発車', 'Departure', 1.6); Sound.playSfx('horn'); },
+    update() {
+      const t = Game.pt; trainRoot.position.x = .5 * 4.5 * t * t;
+      Sim.inertiaX = -1.2;
+      if (t > CFG.timing.depart) setPhase('result');
+    }
+  },
+  result: {
+    enter() {
+      Sim.inertiaX = 0;
+      const count = Game.finalCount, load = loadPct(count), S = CFG.score;
+      const capLimit = Math.round(CFG.capacity * S.overCap.pct / 100), over = Math.max(0, count - capLimit);
+      const pPeople = (count - over) * S.perPerson + over * S.overCap.per, pSpecial = Game.specialBoarded * S.special;
+      const pToken = Game.paLeft * S.token;
+      const pAlight = Game.alightOk * S.alightOk - Game.alightMiss * S.alightMiss;
+      const pDrunk = Game.drunkOut * CFG.drunk.bonus - Game.drunkMiss * CFG.drunk.penalty;
+      const pOnTime = Game.delay <= 0 ? S.onTime : 0, pDelay = Math.round(Game.delay * S.delayPerSec);
+      const pCombo = Game.maxCombo * S.comboPer, pStar = Game.starTotal * S.star;
+      const avgPain = Game.painTime > 0 ? Game.painSum / Game.painTime : 0;
+      const pComfort = Math.round((1 - clamp(avgPain, 0, 1)) * S.comfort);
+      const score = Math.max(0, pPeople + pSpecial + pOnTime - pDelay + pCombo + pStar + pComfort + pToken + pAlight + pDrunk);
+      let changed = false;
+      if (count > Game.saved.best) { Game.saved.best = count; Game.saved.bestLoad = load; changed = true; }
+      if (score > Game.saved.bestScore) { Game.saved.bestScore = score; changed = true; }
+      if (Game.starTotal > Game.saved.bestStars) { Game.saved.bestStars = Game.starTotal; changed = true; }
+      if (changed) Store.save(Game.saved);
+      let rank = RANKS[0]; for (const r of RANKS) if (load >= r.min) rank = r;
+      const breakdown = '乗車 ' + count + (over ? '（超過 ' + over + '×' + S.overCap.per + '）' : '×' + S.perPerson) + ' +' + pPeople +
+        ' / 優先客 ' + Game.specialBoarded + '×' + S.special + ' +' + pSpecial +
+        ' / 降車 ' + Game.alightOk + '✓' + Game.alightMiss + '✗ ' + (pAlight >= 0 ? '+' : '−') + Math.abs(pAlight) +
+        '\n定時 +' + pOnTime + ' / 遅延 −' + pDelay + ' / コンボ ' + Game.maxCombo + '×' + S.comboPer + ' +' + pCombo + ' / 快適 +' + pComfort +
+        '\n★ ' + Game.starTotal + '/' + STAGES.length * 3 + ' +' + pStar +
+        '（' + Game.stationStars.map(n => '★'.repeat(n) + '☆'.repeat(3 - n)).join(' ') + '）' +
+        ' / 放送残 ' + Game.paLeft + '×' + S.token + ' +' + pToken +
+        (Game.drunkOut || Game.drunkMiss ? ' / 酔っ払い ' + Game.drunkOut + '✓' + Game.drunkMiss + '✗ ' + (pDrunk >= 0 ? '+' : '−') + Math.abs(pDrunk) : '');
+      UI.showHud(false);
+      UI.showResult({ count, load, best: Game.saved.bestScore, rank, delay: Game.delay, score, breakdown,
+        badges: BADGES.filter(b => b.ok(Game)) });
+    },
+    update() {}
+  }
+};
+function doorBlocked(di) {
+  const dx = CFG.car.doorXs[di];
+  let dens = 0, inDoorway = 0;
+  for (const b of Sim.bodies) {
+    if (b.state === 'boarding' && b.door === di && b.z > 1.25) inDoorway++;
+    if (b.state === 'alighting' && Math.abs(b.x - dx) < 1.0 && b.z > .6) return true;   // let people off first
+    if (b.side !== 'in' || b.stubborn) continue;                                   // door-standers slow boarding instead of blocking it
+    const d = Math.hypot(b.x - dx, b.z - 1.05); if (d < .6) dens += .6 - d;
+  }
+  return dens > .9 || inDoorway >= 2;
+}
+function nearestInQueue(q) {
+  let bl = -1;
+  for (let i = 0; i < q.lines.length; i++) if (q.lines[i].length && (bl < 0 || Math.abs(q.lineXs[i]) < Math.abs(q.lineXs[bl]) - .01 ||
+      (Math.abs(Math.abs(q.lineXs[i]) - Math.abs(q.lineXs[bl])) < .01 && q.lines[i].length > q.lines[bl].length))) bl = i;
+  return bl < 0 ? null : q.lines[bl].shift();
+}
+
+// Last-minute rush: take the nearest person who has already walked up to the door (not someone still running from far away)
+function takeReadyFromQueue(q) {
+  let bl = -1, bi = -1, bz = 1e9;
+  for (let i = 0; i < q.lines.length; i++) q.lines[i].forEach((m, k) => {
+    if (Math.abs(m.position.x - q.cx) < 1.6 && m.position.z < 3.6 && m.position.z < bz) { bz = m.position.z; bl = i; bi = k; }
+  });
+  return bl < 0 ? null : q.lines[bl].splice(bi, 1)[0];
+}
+
+function resetRun() {
+  clearStanding(); spawnSeated(); spawnInitialStanding(CFG.initialStanding);
+  trainRoot.position.set(0, 0, 0); Game.platformX = 0; PLATFORM.group.position.x = 0;
+  Game.stageIdx = 0; Game.finalCount = 0; Sim.inertiaX = 0;
+  Game.delay = 0; Game.stationDelay = 0; Game.carryDelay = 0; Game.stationStart = 0;
+  Game.jamSeq = []; Game.jamExtra = 0; Game.leavers = []; Game.pushBackCD = 0;
+  Game.specialBoarded = 0; Game.maxCombo = 0; Game.combo = 0; Game.lastPushT = -99;
+  Game.starTotal = 0; Game.stationMissed = 0; Game.stationLeft = 0;
+  Game.stationStars = []; Game.pushPow = 0;
+  Game.painSum = 0; Game.painTime = 0; Game.specialTotal = 0; Game.perfectHinted = false;
+  Game.paLeft = CFG.pa.tokens; Game.paT = 0; Game.doorHinted = false;
+  Game.alightOk = 0; Game.alightMiss = 0;
+  Game.drunk = null; Game.drunkOut = 0; Game.drunkMiss = 0; Game.drunkT = 0; Game.drunkCall = false;
+  hideForecast(); Game.rushWarned = false;
+  Game.events = STAGES.map(() => rollEvent());   // station events for the whole run (forecast and real queues share them)
+  setDoors(false); for (let i = 0; i < Sim.doorOpen.length; i++) Sim.doorOpen[i] = 0; updateDoors(0);
+  setupStation(0);
+}
+
+/* =====================================================================
+   VISUAL SYNC — physics -> meshes, expressions, idle animation
+   ===================================================================== */
+function syncPeople(dt, time) {
+  const k = Math.min(1, dt * 2.5), live = Game.phase !== 'title' && Game.phase !== 'result';
+  Game.pushBackCD = Math.max(0, Game.pushBackCD - dt);
+  for (const b of Sim.bodies) {
+    b.ps += (b.pAcc + b.near * .02 - b.ps) * k;
+    People.setExpr(b.mesh, exprLevel(b.ps));
+    if (live && b.mesh.userData.expr === 3 && b.side === 'in') {
+      b.limitT = (b.limitT || 0) + dt;
+      if (b.limitT > CFG.pushBack.hold && Game.pushBackCD <= 0) {
+        pushBack(b); b.limitT = -CFG.pushBack.cooldown; Game.pushBackCD = CFG.pushBack.globalGap;
+      }
+    } else b.limitT = Math.min(0, (b.limitT || 0) + dt);
+    const m = b.mesh;
+    m.position.set(b.x, 0, b.z);
+    const th = b.state === 'inside' ? b.face : b.state === 'alighting' ? 0 : Math.PI;
+    b.heading = lerpAngle(b.heading, th, Math.min(1, dt * 2));
+    const lx = clamp(Sim.inertiaX * .025 + b.vx * .05, -.12, .12), lz = clamp(b.vz * .05, -.12, .12);
+    const c = Math.cos(b.heading), s = Math.sin(b.heading);
+    m.rotation.set(lz * c - lx * s, b.heading, -(lx * c + lz * s));
+    const e = m.userData.expr, h = m.userData.h;
+    m.scale.set(h, h * (1 + Math.sin(time * 7 + m.userData.bob) * .012 * e), h);
+    const sq = b.squash || 0;
+    if (sq > 0) { m.scale.x *= 1 + sq * .14; m.scale.z *= 1 - sq * .25; b.squash = Math.max(0, sq - dt * 3); }
+  }
+  // seated passengers react to the crowd in front of their knees
+  Game.seatedTimer -= dt;
+  if (Game.seatedTimer <= 0) {
+    Game.seatedTimer = .25;
+    for (const sp of Game.seated) {
+      let p = 0; const fz = sp.side * (CFG.car.seatEdge - .2);
+      for (const b of Sim.bodies) if (b.side === 'in' && Math.abs(b.x - sp.x) < .42 && Math.abs(b.z - fz) < .35) p += b.ps * .6 + .05;
+      sp.ps = lerp(sp.ps, p, .5); People.setExpr(sp.mesh, exprLevel(sp.ps));
+    }
+  }
+  // platform people: queues glide forward, idle bob
+  for (const q of Game.queues) for (let li = 0; li < q.lines.length; li++) q.lines[li].forEach((m, kk) => {
+    const t = queueSlot(q, li, kk), d = m.position.distanceTo(t);
+    if (d > 1e-3) m.position.lerp(t, Math.min(1, dt * 3, dt * CFG.queueWalk / d));
+  });
+  for (const c of PLATFORM.group.children) if (c.userData && c.userData.pose) { const h = c.userData.h; c.scale.set(h, h * (1 + Math.sin(time * 2 + c.userData.bob) * .006), h); }
+  handRing.material.opacity = Math.max(0, handRing.material.opacity - dt * (Input.down ? .2 : 2.5));
+}
+
+/* =====================================================================
+   INPUT — pointer: top view = drag crowd, side view = swipe up to shove
+   ===================================================================== */
+const Input = { down: false, lastY: 0, lastT: 0, lastW: null, pushAccum: 0, id: null, downX: 0, downY: 0, downT: 0 };
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), handPlane = new THREE.Plane(V3(0, 1, 0), -.9);
+function worldAtXY(x, y) {
+  ndc.set(x / window.innerWidth * 2 - 1, -(y / window.innerHeight) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  const p = new THREE.Vector3();
+  return ray.ray.intersectPlane(handPlane, p) ? p.sub(trainRoot.position) : null;
+}
+function worldAt(e) { return worldAtXY(e.clientX, e.clientY); }
+// Input meaning depends on the current view, chosen by the player.
+const canDrag = () => Cam.mode === 'top' && ['board', 'closing', 'travel', 'arrive', 'intro', 'pushPrep', 'push', 'finalClose'].includes(Game.phase);
+const canShove = () => Cam.mode === 'side' && ['pushPrep', 'push'].includes(Game.phase);
+const canZoom = () => !['title', 'result'].includes(Game.phase);
+const Pointers = new Map(); let pinch = null;
+function pinchState() {
+  const [a, b] = [...Pointers.values()];
+  return { d: Math.max(20, Math.hypot(a.x - b.x, a.y - b.y)), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+}
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  Pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (Pointers.size >= 2) { Input.down = false; Input.lastW = null; Grab.end(); pinch = canZoom() ? pinchState() : null; return; }
+  Input.down = true; Input.id = e.pointerId; Input.lastY = e.clientY; Input.lastT = performance.now(); Input.lastW = worldAt(e);
+  Input.downX = e.clientX; Input.downY = e.clientY; Input.downT = Input.lastT;
+  if (canShove()) Input.pushAccum += 16;
+  else if (canDrag() && Input.lastW) Grab.start(Input.lastW);
+});
+canvas.addEventListener('pointermove', e => {
+  if (Pointers.has(e.pointerId)) Pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch && Pointers.size >= 2) {
+    const p = pinchState();
+    Cam.zoom = clamp(Cam.zoom * p.d / pinch.d, CFG.cam.zoomMin, CFG.cam.zoomMax);
+    const a = worldAtXY(pinch.mx, pinch.my), b = worldAtXY(p.mx, p.my);
+    if (a && b) camPan(a.sub(b));
+    pinch = p; return;
+  }
+  if (!Input.down || e.pointerId !== Input.id) return;
+  const now = performance.now(), dt = Math.max(.008, (now - Input.lastT) / 1000);
+  if (canShove()) { const dy = e.clientY - Input.lastY; if (dy < 0) Input.pushAccum += -dy; }
+  else if (canDrag()) {
+    const w = worldAt(e);
+    if (w) { if (Input.lastW) handSwipe(Input.lastW, w, dt); Grab.move(w); }
+    Input.lastW = w;
+  }
+  Input.lastY = e.clientY; Input.lastT = now;
+});
+const endPointer = e => {
+  Pointers.delete(e.pointerId); if (Pointers.size < 2) pinch = null;
+  if (!Input.down || e.pointerId !== Input.id) return;
+  const quick = performance.now() - Input.downT < 220 && Math.hypot(e.clientX - Input.downX, e.clientY - Input.downY) < 12;
+  if (quick && canDrag()) {
+    const w = worldAt(e);
+    if (w) {
+      const di = Game.phase === 'board' ? doorAtPlatform(w) : -1;
+      if (di >= 0) { Game.pushDoor = di; UI.quip('押し込みドアを変更'); }
+      else tapPulse(w);
+    }
+  }
+  Input.down = false; Input.lastW = null; Grab.end();
+};
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('wheel', e => {
+  if (!canZoom()) return;
+  e.preventDefault();
+  Cam.zoom = clamp(Cam.zoom * Math.exp(-e.deltaY * .0015), CFG.cam.zoomMin, CFG.cam.zoomMax);
+}, { passive: false });
+
+$('startBtn').addEventListener('click', () => { Sound.init(); setPhase('intro'); });
+$('retryBtn').addEventListener('click', () => { Sound.init(); setPhase('intro'); });
+$('homeBtn').addEventListener('click', () => { resetRun(); setPhase('title'); });
+
+// ---------- player-controlled view ----------
+function canToggleView() { return !['title', 'result', 'intro', 'depart'].includes(Game.phase); }
+function toggleView() { if (!canToggleView()) return; Grab.end(); Input.down = false; camGo(Cam.mode === 'side' ? 'top' : 'side', .7); }
+function cycleDoor(dir) {
+  if (Game.phase !== 'board' || Cam.mode !== 'side') return;
+  const n = CFG.car.doorXs.length; Game.pushDoor = (Game.pushDoor + dir + n) % n; camGo('side', .5);
+}
+// camera is automatic now (top = arrange, side = shove); manual view / door buttons are no longer bound
+$('paBtn').addEventListener('click', usePA);
+
+/* =====================================================================
+   MAIN LOOP
+   ===================================================================== */
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+let last = performance.now(), time = 0;
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now; time += dt;
+  Game.pt += dt;
+  PHASES[Game.phase].update(dt);
+  if (!['travel', 'arrive', 'arriveFinal', 'depart'].includes(Game.phase)) Sim.inertiaX = lerp(Sim.inertiaX, 0, Math.min(1, dt * 4));
+  if (!['travel', 'arrive', 'arriveFinal'].includes(Game.phase)) Game.platV = 0;
+  updateJam(dt);
+  updateDoors(dt);
+  Sound.setTrainSpeed(Game.phase === 'depart' ? 4.5 * Game.pt : Math.abs(Game.platV), dt);
+  Sound.setCrowd(platformCrowdLevel(), dt);
+  Sound.setPain(crowdPainLevel(), dt);
+  Game.pushPow = Math.max(0, Game.pushPow - dt * CFG.push.powDecay);
+  Game.paT = Math.max(0, Game.paT - dt);
+  UI.setPA(['board', 'pushPrep', 'push'].includes(Game.phase), Game.paLeft, Game.paT > 0);
+  perfectZone.visible = Game.phase === 'push';
+  doorMarker.visible = (Game.phase === 'board' && pushLikely()) || Game.phase === 'pushPrep';
+  if (doorMarker.visible) { doorMarker.position.x = CFG.car.doorXs[Game.pushDoor]; doorMarker.material.opacity = .35 + .3 * Math.sin(time * 6); }
+  { const busy = Game.phase === 'travel' && Game.stageIdx + 1 < STAGES.length;          // travelling: flash the floor in front of crowded doors
+    const cnt = busy ? stationDoorCounts(Game.stageIdx + 1) : null, per = busy ? STAGES[Game.stageIdx + 1].perDoor : 1;
+    CRUSH.forEach((z, i) => { z.visible = !!busy && cnt[i] / Math.max(1, per) >= 1.2; if (z.visible) z.material.opacity = .2 + .15 * Math.sin(time * 6); }); }
+  rushZone.visible = (Game.phase === 'board' && Game.rushWarned) || Game.phase === 'pushPrep';
+  if (rushZone.visible) { rushZone.position.x = CFG.car.doorXs[Game.pushDoor]; rushZone.material.opacity = .22 + .18 * Math.sin(time * 6); }
+  RUSHSIGN.visible = rushZone.visible;
+  if (RUSHSIGN.visible) { const k = 1 + .08 * Math.sin(time * 8); RUSHSIGN.position.x = CFG.car.doorXs[Game.pushDoor]; RUSHSIGN.scale.set(1.5 * k, .75 * k, 1); }
+  Grab.update();
+  Sim.step(dt);
+  updateAlighting(dt);
+  updateDrunk(dt);
+  syncPeople(dt, time);
+  if (Game.phase !== 'title' && Game.phase !== 'result') {
+    const pain = crowdPainLevel();
+    UI.setCount(countAboard(), loadPct(countAboard())); UI.setStress(pain);
+    if (Game.phase === 'board' || Game.phase === 'pushPrep' || Game.phase === 'push') { Game.painSum += pain * dt; Game.painTime += dt; }
+    const sp = Game.specials;
+    UI.setGoals([
+      !Game.missedJudged ? 'pending' : Game.stationMissed === 0 ? 'ok' : 'ng',
+      !sp.length ? 'ok' : sp.some(s => s.state === 'left') ? 'ng' : sp.every(s => s.state === 'done') ? 'ok' : 'pending',
+      Game.stationDelay > CFG.stars.delayMax ? 'ng' : Game.starJudged ? 'ok' : 'pending'
+    ]);
+  }
+  // gentle car sway while moving
+  CAR.group.rotation.x = Math.sin(time * 3.1) * .004 * Math.min(1, Math.abs(Game.platV) / 20);
+  UI.update(dt);
+  UI.viewCtl(false, Cam.mode === 'side', false, false);
+  UI.setDelay(Game.delay, Game.phase !== 'title' && Game.phase !== 'result');
+  camUpdate(dt);
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+document.addEventListener('visibilitychange', () => {
+  last = performance.now();
+  if (document.hidden) Sound.pause(); else Sound.resume();
+});
+
+resetRun();
+setPhase('title');
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => drawSign(PLATFORM.sign, STAGES[Math.min(Game.stageIdx, STAGES.length - 1)].route));
+requestAnimationFrame(frame);
+</script>
+<!-- APPSTUDIO_PWA_SCRIPT_START -->
+<script>
+window.addEventListener("load", function () {
+    if (location.protocol !== "file:" && location.protocol !== "about:" && "serviceWorker" in navigator) {
+        navigator.serviceWorker.register("./sw.js").catch(function (error) {
+            console.warn("Service Worker registration failed:", error);
+        });
+    }
+});
+</script>
+<!-- APPSTUDIO_PWA_SCRIPT_END -->
+</body>
+</html>
