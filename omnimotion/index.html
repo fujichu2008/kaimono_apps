@@ -1317,6 +1317,64 @@ body.ctrl-hidden{cursor:none}
     // UVの中央を正面とし、表情を立体表面へ追従させる。
     const face = node(head,0,0,0);
     face.scale.x = clamp(+o.faceWidth||1,.86,1.15);
+
+    // Portrait Identity
+    // identityを指定した人物だけに固有の顔立ちと髪型を適用する。
+    // 通常の乱数を消費せず、同じ人物IDから同じ形状を再現する。
+    const custom=o.identity && typeof o.identity==='object' ? o.identity : null;
+
+    function makeIdentity(p) {
+      let h=2166136261;
+      for(const ch of String(p.seed ?? id ?? '')) {
+        h=Math.imul(h^ch.codePointAt(0),16777619);
+      }
+
+      function trait(key,center=0,spread=.8){
+        h=(Math.imul(h,1664525)+1013904223)>>>0;
+        return clamp(
+          Number.isFinite(p[key])
+            ? p[key]
+            : center+spread*(h/2147483648-1),
+          -1,1
+        );
+      }
+
+      // 顎幅、頬の張り、顔の長さ
+      const profiles={
+        oval:[-.2,0,.2],
+        round:[.35,.65,-.7],
+        square:[.9,.1,0],
+        heart:[-.8,.55,-.2],
+        long:[-.12,-.35,.9],
+        diamond:[-.55,.9,.35]
+      };
+
+      const shape=profiles[p.shape];
+      const randomShape=[trait('jawWidth'),trait('cheek'),trait('length')];
+      const base=Array.isArray(shape)?shape:randomShape;
+
+      return {
+        jaw:trait('jawWidth',base[0],.15),
+        cheek:trait('cheek',base[1],.12),
+        length:trait('length',base[2],.12),
+        spacing:trait('spacing'),
+        eyes:trait('eyes'),
+        slant:trait('slant'),
+        brow:trait('browWeight'),
+        nose:trait('nose'),
+        mouth:trait('mouth'),
+        lips:trait('lips'),
+        age:clamp(+p.age||0,0,1),
+        part:trait('part'),
+        volume:trait('volume',0,.55),
+        fringe:trait('fringe',0,.4),
+        phase:h/4294967296*TAU
+      };
+    }
+
+    const F=custom?makeIdentity(custom):null;
+    if(F) face.scale.y=1+.075*F.length;
+
     const tex = canvasTexture(512,256);
     tex.encoding = T.LinearEncoding;
     tex.generateMipmaps = false;
@@ -1352,15 +1410,53 @@ body.ctrl-hidden{cursor:none}
       const val=k=>lerp(lo[k],hi[k],f);
 
       for(let i=0;i<=80;i++){
-        const u=i/80, ang=TAU*(u-.5), x=val(1)*Math.sin(ang);
+        const u=i/80, ang=TAU*(u-.5);
+        let x=val(1)*Math.sin(ang);
         let z=val(3)+val(2)*Math.cos(ang);
 
+        if(F){
+          // 下顎・頬骨・こめかみの独立した輪郭変形
+          const jawZone=bell((y-.036)/.037);
+          const cheekZone=bell((y-.089)/.026);
+          const lowerZone=bell((y-.018)/.022);
+          x*=1+.19*F.jaw*jawZone+.085*F.cheek*cheekZone;
+          z+=Math.max(0,Math.cos(ang))*(
+            .007*F.jaw*lowerZone
+            +.0035*F.cheek*cheekZone
+            -.003*F.age*bell((y-.075)/.025)
+          );
+        }
+
         if(Math.abs(ang)<1.5){
-          const dx=Math.abs(x)-.032;
-          z+=bell(x/.012)*(.014*bell((y-.109)/.032)+.019*bell((y-.085)/.011))
-            +.006*bell((Math.abs(x)-.011)/.007)*bell((y-.081)/.006)
-            +bell(dx/.022)*(.006*bell((y-.094)/.017)-.006*bell((y-.12)/.011))
-            +.004*bell(x/.023)*bell((y-.055)/.01);
+          if(F){
+            const eyeX=.032+.0048*F.spacing;
+            const dx=Math.abs(x)-eyeX;
+            const noseWidth=.012*(1+.19*F.nose);
+            const noseHeight=1+.32*F.nose;
+            const eyeY=.12+.0025*F.slant*Math.sign(dx);
+            const cheekMass=.006+.003*F.cheek;
+
+            z+=bell(x/noseWidth)*noseHeight*(
+              .014*bell((y-.109)/.032)
+              +.019*bell((y-.085)/.011)
+            );
+            z+=.006*bell((Math.abs(x)-.011*(1+.18*F.nose))/.007)
+              *bell((y-.081)/.006);
+            z+=bell(dx/.022)*(
+              cheekMass*bell((y-.094)/.017)
+              -(.006+.0018*F.age)*bell((y-eyeY)/.011)
+            );
+            z+=.004*(1+.35*F.lips)
+              *bell(x/(.023+.003*F.mouth))
+              *bell((y-.055)/.01);
+            z+=.0035*F.age*bell(dx/.027)*bell((y-.139)/.009);
+          } else {
+            const dx=Math.abs(x)-.032;
+            z+=bell(x/.012)*(.014*bell((y-.109)/.032)+.019*bell((y-.085)/.011))
+              +.006*bell((Math.abs(x)-.011)/.007)*bell((y-.081)/.006)
+              +bell(dx/.022)*(.006*bell((y-.094)/.017)-.006*bell((y-.12)/.011))
+              +.004*bell(x/.023)*bell((y-.055)/.01);
+          }
         }
         xyz.push(x,y,z);
         uv.push(u,j/56);
@@ -1382,7 +1478,114 @@ body.ctrl-hidden{cursor:none}
 
     // 生え際を前後・左右で変化させた頭髪
     const style=o.hairStyle||'short';
-    if(style!=='none'){
+
+    // 頭部断面に沿った連続曲面と毛束を1メッシュにまとめる。
+    // 毛流れ、分け目、長さ、ボリュームを人物ごとに指定可能。
+    function sculptHair(){
+      const long=style==='long'||style==='bob'||style==='waves';
+      const crop=style==='crop', curl=style==='curly', back=style==='slick';
+      const split=style==='center'?0:style==='side'?(F.part<0?-.62:.62):F.part*.68;
+      const wave=style==='waves'||curl;
+      const pos=[], colors=[], ix=[];
+      const N=96, M=28;
+
+      // 頭頂から頭の断面に沿わせ、側面と後頭部で毛先を伸ばす。
+      function strand(a,v,raise,tone){
+        const ca=Math.cos(a);
+        const front=smooth((ca-.35)/.43);
+        const side=smooth((.04-ca)/.64);
+        const part=bell((a-split)/.105);
+        const bangs=style==='bangs'?.031:style==='side'?.016:back?-.009:0;
+        const locks=Math.sin(a*16+F.phase)+.46*Math.sin(a*31+1.2);
+
+        const line=.178+.012*part-.011*F.fringe-bangs
+          -(style==='side'?.025*bell((a+split*.62)/.49):0)
+          -(style==='center'?.033*bell((Math.abs(a)-.53)/.38):0);
+
+        const edge=lerp(.135-.077*side,line,front)+.0015*locks
+          -.022*bell((Math.abs(a)-1.19)/.105)*(long?0:1);
+
+        const fall=long?smooth((.68-ca)/.48):0;
+        const bottom=lerp(edge,(style==='bob'?.016:-.112)+.009*locks,fall);
+        const y=.23-(.23-bottom)*(1-Math.cos(v*1.57079632679));
+        const yy=Math.max(.10,y);
+
+        let k=1;
+        while(k<rows.length-1&&rows[k][0]<yy) k++;
+        const l=rows[k-1], r=rows[k];
+        const t=clamp((yy-l[0])/(r[0]-l[0]),0,1);
+        const val=i=>lerp(l[i],r[i],t);
+        const cap=smooth((y-.13)/.10);
+
+        // 分け目から左右へ流れる髪
+        const sweep=style==='side'?.98:style==='center'?.69:back?.04:.28;
+        const flow=a+sweep*Math.sin(v*Math.PI)
+          *(split-.18*Math.sin(a))*(.65+.35*ca)
+          +(wave?.035:.009)*Math.sin(13*v+3*a+F.phase)*v;
+
+        const ripple=Math.sin(23*a+3*v+F.phase)*.0015
+          +Math.cos(49*a-v*5)*.0007;
+
+        const roll=curl?.007*Math.sin(17*a+v*19)*Math.sin(12*a-v*23):0;
+        const bulk=(crop?.006:curl?.023:back?.009:.014)*(1+.36*F.volume);
+
+        const depth=bulk*(1-.48*part*front)+ripple+roll+raise
+          +fall*(.011+.009*Math.sin(v*16+a*3)*(wave?1:.16));
+
+        const dr=depth*smooth((.23-y)/.042);
+        const tuck=smooth((v-.89)/.11);
+        const radius=dr*(1-.32*tuck);
+
+        pos.push(
+          (val(1)+radius)*Math.sin(flow),
+          y+cap*(bulk+.003+raise)*(1-.22*part*front*smooth(v*4))
+            +.012*front*Math.sin(v*Math.PI)*smooth(v*5)*(style==='side'||back?1:0),
+          val(3)+(val(2)+radius)*Math.cos(flow)-.012*fall*tuck
+        );
+
+        const shade=tone*(.94+.075*locks+.045*Math.sin(57*a+v*7)-.16*tuck);
+        colors.push(shade,shade,shade);
+      }
+
+      function strip(cols,steps,point){
+        const start=pos.length/3;
+        for(let j=0;j<=steps;j++) for(let i=0;i<=cols;i++){
+          point(i/cols,j/steps);
+          const n=start+j*(cols+1)+i;
+          if(i<cols&&j<steps) {
+            ix.push(n,n+cols+1,n+1,n+1,n+cols+1,n+cols+2);
+          }
+        }
+      }
+
+      strip(N,M,(u,v)=>strand((u-.5)*TAU,v,0,1));
+
+      // 毛束を根元から毛先へ細くし、全体を1メッシュに統合する。
+      if(!crop) for(let j=0;j<48;j++){
+        const center=(j+.5)/48*TAU-Math.PI;
+        const width=.074+.019*Math.sin(j*4.7+F.phase);
+        const tip=.97+.026*Math.sin(j*7.6);
+
+        strip(4,15,(u,v)=>{
+          const w=width*(1-.96*smooth((v-.61)/.39));
+          const a=center+(2*u-1)*w+.036*Math.sin(v*4+j)*Math.sin(v*Math.PI);
+          const lift=.0045*Math.sin(u*Math.PI)*Math.sin(v*Math.PI);
+          strand(a,.14+(tip-.14)*v,lift-.0009,1.03+.12*Math.sin(j*2.4));
+        });
+      }
+
+      const hairGeo=new T.BufferGeometry();
+      hairGeo.setIndex(ix);
+      hairGeo.setAttribute('position',new T.Float32BufferAttribute(pos,3));
+      hairGeo.setAttribute('color',new T.Float32BufferAttribute(colors,3));
+      hairGeo.computeVertexNormals();
+      hair.vertexColors=true;
+      mesh(hairGeo,hair,{parent:face});
+    }
+
+    if(F && style!=='none'){
+      sculptHair();
+    } else if(style!=='none'){
       const cap=new T.SphereGeometry(1,40,20);
       const p=cap.attributes.position;
 
@@ -1451,10 +1654,24 @@ body.ctrl-hidden{cursor:none}
         blush.addColorStop(0,'rgba(177,55,46,.18)');
         blush.addColorStop(1,'rgba(177,55,46,0)');
         dot(44,27,31,24,blush);
-        dot(10,41,3.4,1.6,'rgba(72,29,22,.48)');
+        dot(F?10+F.nose*1.8:10,41,F?3.4+F.nose*.6:3.4,1.6,'rgba(72,29,22,.48)');
 
-        // 眼裂・虹彩・瞳孔・反射光
-        c.translate(33,-5);
+        // 加齢に伴う目の下、頬、口元の陰影
+        if(F && F.age>.05){
+          const age=F.age;
+          arc(18,10,33,18,49,9,.85,'rgba(91,50,39,'+(.23*age)+')');
+          arc(17,44,27,49,31,67,.85,'rgba(107,56,41,'+(.25*age)+')');
+          arc(48,-7,54,-11,59,-10,.72,'rgba(96,53,40,'+(.28*age)+')');
+          arc(48,-4,55,-4,60,-1,.72,'rgba(96,53,40,'+(.24*age)+')');
+          arc(2,-41,21,-44,39,-40,.7,'rgba(100,55,41,'+(.18*age)+')');
+        }
+
+        // 目の間隔・大きさ・目尻の角度
+        c.translate(F?33+F.spacing*5:33,-5);
+        if(F){
+          c.rotate(-F.slant*.145);
+          c.scale(1+.13*F.eyes,1+.17*F.eyes-.09*F.age);
+        }
         const h=(1-blink)*(1+.48*wide-.24*Math.max(0,smile));
         c.save();
         c.beginPath();
@@ -1476,24 +1693,33 @@ body.ctrl-hidden{cursor:none}
         arc(-15,2,0,10*h,16,0,.85,'rgba(90,42,32,.55)');
         arc(-14,-2,0,-13*h-5,16,-4,1,'rgba(96,46,35,.35)');
 
-        // 眉の高さと傾き
+        // 眉の高さ・傾き・太さ・アーチ
         c.translate(0,-19-8*brow);
         c.rotate(tilt*.31);
+        if(F){
+          c.scale(1-.045*F.spacing,1+.39*F.brow);
+          c.rotate(-.055*F.slant);
+        }
         c.fillStyle='#'+hair.color.getHexString();
         c.beginPath();
         c.moveTo(-19,1);
-        c.quadraticCurveTo(4,-9,23,3);
-        c.quadraticCurveTo(6,-2,-18,6);
+        c.quadraticCurveTo(4,F?-9+3*F.brow:-9,23,3);
+        c.quadraticCurveTo(6,F?-2+2*F.brow:-2,-18,6);
         c.fill();
         c.restore();
       }
 
       // 口角・唇・口腔・発話時の歯
       c.translate(0,66);
+      if(F){
+        c.scale(1+.17*F.mouth,1+.27*F.lips);
+      }
       const w=27+5*smile-8*round;
       const corner=-8*smile, gap=16*open;
 
-      c.fillStyle='rgba(141,52,48,.67)';
+      c.fillStyle=F
+        ? 'rgba(141,52,48,'+clamp(.62+.11*F.lips-.09*F.age,.38,.8)+')'
+        : 'rgba(141,52,48,.67)';
       c.beginPath();
       c.moveTo(-w,corner);
       c.quadraticCurveTo(-7,-8,0,-4);
@@ -3682,6 +3908,7 @@ const INSTRUCTION_EXAMPLES = Object.freeze({
         { label: '🎞 場面転換を演出', text: '場面転換を内容に合わせて使い分け、つながりが自然で印象に残るようにして' },
         { label: '🗣 会話を自然に', text: 'セリフをもっと自然な話し言葉にして、間や相づち、感情の変化を加えて' },
         { label: '🎭 人物を高精細化', text: '主要人物をportraitV2またはそれ以上に精密な独自3D造形へ移行してください。年齢・体格・顔立ち・髪・衣装・指先・小道具を作り込み、表情、視線、まばたき、呼吸、重心移動、歩行、会話中の身振り、聞き手の反応を自然にしてください。表情は連続的に変化させ、動作の予備動作と余韻を表現してください。既存人物の個性・話者ID・声・脚本・シーン構成を維持し、人物の寸法変更に必要なカメラと装飾の位置だけ調整してください。スマホ性能予算を守り、シーク時にも同じ演技が再現されるようにしてください。' },
+        { label: '💇 顔・髪型を個性化', text: '主要人物の顔と髪型を個人別に作り込んでください。portraitV2のidentityを活用し、人物ごとに骨格、顎、頬、目の大きさと間隔、眉、鼻、口、年齢感、髪型、毛流れ、分け目、ボリュームを変えてください。全員が同じ顔に見えないことを重視し、正面・斜め・横顔・後頭部でも自然な形状にしてください。同じ人物は全編で同じseedと設定を維持してください。必要なら独自の曲面造形も使ってください。脚本・音声・シーン構成・既存の演技と人物の基本的な設定は維持してください。' },
         { label: '⏱ テンポ改善', text: '冗長な部分を削り、見せ場に時間を使ってテンポよくして' },
         { label: '📱 軽量化', text: '見た目の品質を保ったまま、スマホでよりなめらかに再生できるよう軽量化して' },
         { label: '🎼 BGMを追加', text: '場面ごとの雰囲気に合わせて、abcjs のBGMを追加して。各シーンの感情・テンポ・場所に合わせて曲を作り分け、同じ雰囲気の場面では同じ曲を続け、セリフの邪魔にならない音量にして' }
@@ -3807,7 +4034,20 @@ const RUNTIME_SPEC_TEXT = [
     '・歩行例: const d=t*1.05; a.group.position.z=z0+d; a.walk(d*ctx.TAU/(0.90*a.group.scale.x),1); 正面+z方向の例。回転時は進行方向も合わせる。停止時は resetPose() または walk(0,0)。',
     '・発話中の口・まばたき・呼吸・小さなうなずきは自動。音声の音素解析は行わず発話状態による近似。gesture:false で自動の腕・手首動作を止め、手作業や小道具を持つ演技に使う。',
     '・a.joints.wristL / wristR は手首、ankleL / ankleR は足首、a.head は頭、a.joints.torso は胴、a.surface は顔のMesh。眼鏡、帽子、襟、胸ポケット、ネクタイ、持ち物などを物語に応じてこれらの子として追加できる。顔の材質とmapは表情制御で使用するため上書きしない。',
-    '・portraitV2 は1人約32〜36Mesh、約2万〜2.2万三角形。スマホでは主要人物2〜4人を目安にし、全体の性能予算を優先。遠景の群衆は従来モデルまたは軽量な自作造形を使う。人物はsetupで一度だけ生成し、シーン間で再利用する。',
+    '■ Portrait Identity（portraitV2の個人別造形）',
+    '・新規作品の主要人物には model:"portraitV2" と identity オブジェクトを指定する。identity を省略すると以前のportraitV2の顔・髪型をそのまま再現する。',
+    '・生成例: const a=ctx.actor("tanaka",{model:"portraitV2",scale:0.94,build:1.08,faceWidth:1.03,hairStyle:"side",hair:0x251e1b,skin:0xdeb18d,iris:0x302018,identity:{seed:"tanaka42",shape:"square",age:0.42,jawWidth:0.72,cheek:0.18,eyes:-0.3,spacing:-0.22,slant:0.12,browWeight:0.65,nose:0.4,mouth:0.15,lips:-0.25,part:-0.65,volume:-0.1,fringe:-0.2}});',
+    '・identity:{} だけでもcastIdを種に、人物ごとに異なる顔を決定論的に生成する。seed を文字列または数値で指定するとcastIdから独立した容姿になる。同一人物には全編を通して同じseedと造形設定を使用する。',
+    '・identity.shape は "oval" 卵型、"round" 丸顔、"square" 角顔、"heart" 逆三角形、"long" 面長、"diamond" 頬骨の張った顔。省略時は自動生成。',
+    '・identityの数値はageを除き-1〜1。jawWidth=顎幅、cheek=頬骨の張り、length=顔の長さ、spacing=目の間隔、eyes=目の大きさ、slant=目尻の上がり具合、browWeight=眉の太さ、nose=鼻の大きさと高さ、mouth=口幅、lips=唇の厚み。',
+    '・identity.age は0〜1の加齢表現。0=若々しい成人、0.3=30〜40代程度、0.55=中年、0.8〜1=高齢の目安。これは顔の陰影や輪郭の表現量であり、実年齢そのものではない。白髪や薄い髪色はhairで別に指定する。',
+    '・identity指定時のhairStyleは "short" 自然な短髪、"crop" 刈り込んだ短髪、"side" 七三分け、"center" センター分け、"bangs" 前髪あり、"slick" 後ろへ流した髪、"curly" 巻き毛、"bob" ボブ、"long" ロング、"waves" ウェーブロング、"none" 無毛。',
+    '・髪の調整はidentity内のpart=分け目の左右位置、volume=髪のボリューム、fringe=前髪の長さ。sideではpartの正負で分ける側を決める。centerでは分け目を中央に固定する。',
+    '・人物例1: 42歳の疲れた会社員。hairStyle:"side",hair:0x231f1c,identity:{shape:"long",age:0.48,eyes:-0.45,browWeight:0.4,nose:0.32,part:-0.7,volume:-0.35,fringe:-0.4}。',
+    '・人物例2: 若い研究員。hairStyle:"bob",hair:0x39261d,identity:{shape:"heart",age:0.08,spacing:0.25,eyes:0.48,browWeight:-0.45,nose:-0.3,lips:0.22,volume:0.35}。',
+    '・人物例3: 年配の工場長。hairStyle:"slick",hair:0x85817a,identity:{shape:"square",age:0.86,jawWidth:0.8,cheek:0.4,eyes:-0.48,browWeight:0.65,nose:0.65,volume:-0.55,fringe:-0.7}。',
+    '・人物ごとに輪郭、目、眉、鼻、口、髪のうち少なくとも4要素を意図的に差別化する。髪色や服だけを変えた同一顔の使い回しは避ける。性別や年齢だけで顔型を機械的に決めず、人物の個性として設計する。',
+    '・identity指定時は1人約32〜36Mesh、通常約3万三角形。スマホでは主要人物2〜4人を目安にし、全体の性能予算を優先。遠景の群衆は従来モデルまたは軽量な自作造形を使う。人物はsetupで一度だけ生成し、シーン間で再利用する。',
     '・既存人物を高精細化するときは、従来人物の独自装飾・子Mesh・頭位置・足元・カメラを確認し、必要な座標だけ調整する。従来の .eyes や .mouth の直接操作は portraitV2 では expression と gaze に置き換える。',
     '・ctx.drawText(g, text, x, y, { size, color, align, baseline, weight, serif, stroke, alpha, shadow }) → 2Dレイヤーの文字',
     '・ctx.clamp / ctx.lerp / ctx.smooth / ctx.ease(name, t) / ctx.range(t, a, b, ease) → t が a から b へ進む割合（0〜1、ease 適用）',
@@ -3826,7 +4066,10 @@ const QUALITY_TEXT = [
     '・カメラワーク: ドリーイン、クレーン、周回、パン、ティルト、プッシュイン、手持ち風の揺れ（shake）を、感情と情報の流れに合わせて使い分ける。動きは ease で加減速させ、target は必ず被写体に向ける。',
     '・場面転換: 時間経過は dissolve/fade、場所の切り替えは wipe/slide、驚き・衝撃は flash/whiteout/glitch、視点の集中は iris/zoom、会話の流れは cut。全シーンを同じ転換にしない。',
     '・美術: ctx.sky・ctx.fog・照明（ctx.lights・PointLight・SpotLight）で時間帯と空気感を作る。被写体は lathe・tube・extrude・instances でディテールを作り込み、箱の寄せ集めで済ませない。材質を描き分ける。',
-    '・人物造形: 新規作品で人物が重要な場合は portraitV2 を基本とし、人物ごとに身長・体格・顔幅・髪・肌・虹彩・衣装・小道具を設計する。登場人物の年齢・職業・時代・生活状況が外見から伝わるようにする。',
+    '・人物造形: 新規作品の主要人物には portraitV2 と identity を使用する。制作前に各人物の身長、体格、顔型、顎、頬骨、目の大きさと間隔、眉、鼻、唇、髪型、分け目、肌、虹彩、衣装、小道具を設計する。登場人物の年齢・職業・時代・生活状況が外見から伝わるようにする。',
+    '・キャラクターの識別性: 主要人物を並べたとき、服装や髪色を隠しても顔だけで識別できる程度に造形を変える。全員の顔を同じ美的基準へ寄せず、輪郭、比率、目鼻立ち、加齢の個人差を表現する。',
+    '・髪の自然さ: 作品の年代や人物の職業に合ったhairStyleを選択し、part、volume、fringeを人物ごとに調整する。全員を同じ短髪や同じ生え際にしない。髪の毛を多数の球や単純な箱で追加せず、必要なら頭部に沿った曲面と先細りの毛束で造形する。',
+    '・造形の拡張性: AIがさらに自然な顔や髪型を実装できる場合は、人物固有のBufferGeometry、UV、頂点カラー、CanvasTexture、曲面状の毛束などを活用してよい。首を回した際の頭髪の追従、耳・額・眉との干渉、横顔と後頭部のシルエットも確認する。',
     '・人物の独自造形: 既成の俳優APIだけで表現できない場合、Three.js r128 の BufferGeometry、頂点変形、独自UV、CanvasTexture、骨格や関節の階層構造を使って作品専用の人物を実装してよい。外部素材や追加ライブラリには依存しない。',
     '・人物の演技: 各シーンで人物の目的・感情・注視対象・重心・手の位置を考え、表情と身体の変化を時間軸に沿って設計する。全員を同じ振幅・周期で動かさない。',
     '・表情演出: 発言の前後で眉、目の開き、口角、視線を段階的に変える。表情は ctx.range や ctx.smooth で0.2〜1.2秒程度かけて移行し、驚き以外は急に切り替えない。',
