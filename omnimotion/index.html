@@ -540,7 +540,8 @@
             <div class="seg-caption">長さの目安</div>
             <div class="seg-row" id="opt-length" style="--cols:4"></div>
             <label class="option-row"><input type="checkbox" id="prompt-sounds-mode" onchange="setCreateOption('sounds', this.checked)"><span>🔈 効果音・環境音つき（場面に合わせて合成で鳴らす）</span></label>
-            <label class="option-row"><input type="checkbox" id="prompt-bgm-mode" onchange="setCreateOption('bgm', this.checked)"><span>🎼 場面ごとのBGMつき（abcjsで場面に合わせた曲を作り分けて流す）</span></label>
+            <label class="option-row"><input type="checkbox" id="prompt-bgm-mode" onchange="setCreateOption('bgm', this.checked)"><span>🎼 場面ごとのBGMつき（独奏〜8重奏・AI自動編成）</span></label>
+            <p class="section-desc" style="margin:4px 4px 0;">楽器や編成はAIが場面に合わせて選びます。指示欄で「弦楽四重奏」「壮大な8重奏」などと指定することもできます。</p>
         </div>
         <p class="quality-note" style="border-left-color:#ffb74d;background:rgba(255,152,0,.12);color:#ffe0b2;">👉 下のボタンを押すと「AIへのお願い文」がコピーされます。ChatGPT・Claude・Gemini などにそのまま貼り付けて送信してください。</p>
         <p class="quality-note">指示には「映画のようなカメラワーク・場面転換・字幕・ナレーション（話者ごとの声）を、スマホで再生できる最高品質で作り込む」要件と、OMNIMOTION専用コードの仕様が自動で付きます。</p>
@@ -647,7 +648,8 @@
             <li><b>長編</b>は「長さの目安」で「長編（分割）」を選ぶと、AIが複数のパートに分けて出力します。1パートずつ<b>🔁 AI反映</b>するとアプリ内でつながり、取り込むたびに続けて再生できます。続きは<b>🤖 指示</b>の「🎞 続きのパートを頼む」で依頼します。</li>
             <li><b>長いコード</b>は分割しなくても受け渡せます。AIがテキストファイルで出した回答は、<b>🔁 AI反映</b>（長押し）の「📂 AIのテキストファイルから反映」で取り込めます。AIへ送るときは「コードの送り方」で「テキストファイルで添付する」を選び、保存したファイルを添付します。</li>
             <li><b>⋯ その他 → 🌐 GitHubに公開</b>で、動画を再生専用のHTMLにしてGitHubへアップロードできます。リポジトリの GitHub Pages を有効にすると、表示されたURLで誰でも再生できます（トークンは Contents の書き込み権限が必要）。</li>
-            <li><b>BGM</b>は、新規作成で「🎼 場面ごとのBGMつき」を選ぶと、場面に合わせた曲（abcjs）が付きます。今の動画に付けたいときは<b>🤖 指示</b>の「🎼 BGMを追加」を使います。BGMは画面に触れてから鳴り、音色の読み込みに通信が必要です（読み込めないときはBGMなしで再生）。</li>
+            <li><b>BGM</b>は、新規作成で「🎼 場面ごとのBGMつき」を選ぶと、AIが場面に合わせて独奏〜8重奏の曲を作ります。今の動画に付けたいときは<b>🤖 指示</b>の「🎼 BGMを追加」を使います。BGMは画面に触れてから鳴り、音色の読み込みに通信が必要です（読み込めないときはBGMなしで再生）。</li>
+            <li><b>🎻 楽器・編成の指定</b>はAI指示欄に「冒頭はピアノ独奏、中盤は弦楽四重奏、最後は壮大な八重奏」「全編をピアノとチェロの二重奏で」などと書いてください。指定がなければAIが選びます。多くの楽器を使用する場合は、最初の音色の読み込みに時間がかかることがあります。</li>
         </ol>
         <p class="section-desc">3D表示部品（Three.js）は外部から読み込みます。オフラインでは表示できません。声の種類は端末にある音声に左右されます（男性の声がない端末では、声の高さで男女を分けます）。</p>
         <div class="modal-buttons"><button type="button" class="btn-action" onclick="closeModal('help-modal'); openOnboarding()">はじめてガイドをもう一度見る</button></div>
@@ -2260,6 +2262,61 @@ body.ctrl-hidden{cursor:none}
     const b = VIDEO && VIDEO.bgm;
     return b && typeof b === 'object' && b.tracks && typeof b.tracks === 'object' ? b : null;
   }
+  // ============================================================
+  // BGM Ensemble V1
+  // 独奏〜8重奏。各パートの楽器と楽譜を共通のABC楽譜へ変換する。
+  // ensembleV1 がない既存作品は元のABC文字列をそのまま使用する。
+  // ============================================================
+  function bgmScore(id, t) {
+    if (typeof t === 'string') return t;
+    if (!t || typeof t !== 'object') return '';
+
+    const abc = typeof t.abc === 'string' ? t.abc : '';
+    if (t.ensembleV1 === undefined) return abc;
+
+    const parts = t.ensembleV1;
+    const header = abc.replace(/\r\n?/g, '\n').trim();
+
+    function invalid(reason) {
+      reportError('BGM「' + id + '」の編成エラー: ' + reason, true);
+      return '';
+    }
+
+    if (!Array.isArray(parts) || parts.length < 1 || parts.length > 8) {
+      return invalid('1〜8パートを指定してください');
+    }
+
+    if (!/^X:\d+\s*$/m.test(header) || !/^K:[^\n]+$/.test(header.split('\n').pop()) ||
+        header.split('\n').some(line => !/^(?:[XTMLQK]:|[ \t]*$)/.test(line))) {
+      return invalid('abc には X: から K: までの共通ヘッダーだけを指定してください');
+    }
+
+    const score = [header];
+
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      const notes = p && typeof p.notes === 'string'
+        ? p.notes.trim().replace(/\r\n?/g, '\n')
+        : '';
+
+      if (!p || !Number.isInteger(p.program) || p.program < 0 || p.program > 127) {
+        return invalid('第' + (i + 1) + 'パートの program は0〜127の整数です');
+      }
+
+      if (!notes || /(?:^[ \t]*[A-Za-z]:|\[[ \t]*[A-Za-z]:|%%|")/m.test(notes)) {
+        return invalid('第' + (i + 1) + 'パートには音符・休符・小節線だけを記述してください');
+      }
+
+      score.push(
+        'V:' + (i + 1),
+        '%%MIDI program ' + p.program,
+        notes
+      );
+    }
+
+    return score.join('\n');
+  }
+
   function bgmInit() {
     const def = bgmDefs();
     if (!def) return;
@@ -2267,13 +2324,15 @@ body.ctrl-hidden{cursor:none}
     bgm.startId = typeof def.start === 'string' ? def.start : '';
     Object.keys(def.tracks).forEach(function (id) {
       const t = def.tracks[id];
-      const abc = typeof t === 'string' ? t : (t && typeof t.abc === 'string' ? t.abc : '');
-      if (!abc.trim()) { console.warn('bgm.tracks.' + id + ': abc がありません'); return; }
+      const abc = bgmScore(id, t);
+      if (!abc.trim()) { console.warn('bgm.tracks.' + id + ': 有効な楽譜がありません'); return; }
       const o = t && typeof t === 'object' ? t : {};
+      const ensemble = Array.isArray(o.ensembleV1);
       bgm.tracks[id] = {
         id: id, abc: abc, loop: o.loop !== false,
         volume: o.volume != null ? clamp(Number(o.volume) || 0, 0, 1) : null,
-        program: o.program != null && isFinite(Number(o.program)) ? clamp(Math.round(Number(o.program)), 0, 127) : null,
+        program: !ensemble && o.program != null && isFinite(Number(o.program)) ? clamp(Math.round(Number(o.program)), 0, 127) : null,
+        partCount: ensemble ? o.ensembleV1.length : 0,
         buffer: null, state: 'idle', promise: null
       };
     });
@@ -3911,7 +3970,8 @@ const INSTRUCTION_EXAMPLES = Object.freeze({
         { label: '💇 顔・髪型を個性化', text: '主要人物の顔と髪型を個人別に作り込んでください。portraitV2のidentityを活用し、人物ごとに骨格、顎、頬、目の大きさと間隔、眉、鼻、口、年齢感、髪型、毛流れ、分け目、ボリュームを変えてください。全員が同じ顔に見えないことを重視し、正面・斜め・横顔・後頭部でも自然な形状にしてください。同じ人物は全編で同じseedと設定を維持してください。必要なら独自の曲面造形も使ってください。脚本・音声・シーン構成・既存の演技と人物の基本的な設定は維持してください。' },
         { label: '⏱ テンポ改善', text: '冗長な部分を削り、見せ場に時間を使ってテンポよくして' },
         { label: '📱 軽量化', text: '見た目の品質を保ったまま、スマホでよりなめらかに再生できるよう軽量化して' },
-        { label: '🎼 BGMを追加', text: '場面ごとの雰囲気に合わせて、abcjs のBGMを追加して。各シーンの感情・テンポ・場所に合わせて曲を作り分け、同じ雰囲気の場面では同じ曲を続け、セリフの邪魔にならない音量にして' }
+        { label: '🎼 BGMを追加', text: '場面ごとの雰囲気に合わせて、abcjs のBGMを追加して。各シーンの感情・テンポ・場所に合わせ、独奏から8重奏までの最適な編成を選択してください。楽器ごとに独立した演奏パートを作り、同じ雰囲気の場面では同じ曲を続け、セリフの邪魔にならない音量にしてください。' },
+        { label: '🎻 音楽の編成を強化', text: '既存BGMの旋律と作品の雰囲気を尊重し、独奏から8重奏までの範囲で、各場面に最適な楽器編成へアレンジしてください。主旋律、対旋律、和声、低音、リズム、余韻を楽器ごとに役割分担させ、静かな場面とクライマックスの編成にメリハリをつけてください。ユーザーが楽器や重奏数を指定した場合はその指示を優先してください。映像・脚本・声の配役は変更しないでください。' }
     ]
 });
 
@@ -4146,14 +4206,65 @@ const BGM_TEXT = [
     '・シーンでは bgm: "曲ID" または { track: "曲ID", volume } で曲を指定する。bgm: false でそのシーンは無音。bgm を省略したシーンは前のシーンの曲を続けて流す（同じ曲なら途切れない。違う曲へはクロスフェードで切り替わる）。',
     '・場面ごとに最適化する: 各シーンの感情・テンポ・場所・時間帯に合わせて曲を作り分ける（例: 導入=静かで広がりのある曲、会話=控えめで温かい曲、緊張・驚き=短調で刻みのある曲、結末=余韻のある長調）。同じ雰囲気が続く場面は同じ曲IDを使い回し、曲数は3〜6曲程度にする。',
     '・各曲は4〜16小節で、ループしても継ぎ目が自然になるよう、最後の小節から最初の小節へ和声がつながるように書く。Q: でテンポ、K: で調、program で音色（ピアノ0、ストリングス48、パッド88〜95など）を場面の感情に合わせて選ぶ。',
-    '・和音が必要なら "Am" のようなコード記号か、V:1 と V:2 の2声までにする。セリフの邪魔をしないよう、音量は0.2〜0.35、メロディは中低域で音数を少なめにする。ナレーション中は自動で少し小さくなる。',
+    '■ 楽器編成・独奏〜8重奏（重要）',
+    '・BGMは1曲につき独奏、二重奏、三重奏、四重奏、五重奏、六重奏、七重奏、八重奏のいずれにも対応する。',
+    '・編成の決定はユーザーの明示的な指定を最優先する。指定がない場合は、作品の題材、時代、感情、セリフの密度、映像のスケール、場面の重要度を考慮してAIが曲ごとに判断する。',
+    '・全曲を機械的に8重奏にしない。独奏の静けさ、室内楽の親密さ、多重奏の広がりを使い分けて、作品全体の音楽的な起伏を設計する。',
+    '・ユーザーが八重奏と指定した場合は8つの独立した演奏パートを作る。四重奏なら4パート。楽器の種類が同じでも、第1バイオリン・第2バイオリンのように異なる演奏内容を持つパートとして扱える。',
+    '・1人の楽器奏者が演奏する和音は1パートとしてよい。和音の音数と演奏パート数を混同しない。',
+    '・編成を指定する場合は ensembleV1 形式を使う。従来のabcとprogramだけの楽曲形式も引き続き使用できる。',
+    '',
+    '■ ensembleV1 のデータ形式',
+    '・bgm: { volume: 0.25, start: "theme", tracks: { theme: { abc: "X:1\\nT:Theme\\nM:4/4\\nL:1/4\\nQ:1/4=84\\nK:C", ensembleV1: [ { program: 40, notes: "CDEF|G2E2|ABcd|G4|" }, { program: 42, notes: "C,2G,2|A,2E,2|F,2C2|G,4|" } ], volume: 0.23, loop: true } } }',
+    '・ensembleV1 は1〜8個のオブジェクトからなる配列。配列の順番が演奏パートの番号になる。',
+    '・abc には全パート共通のヘッダーだけを書く。X: T: M: L: Q: K: の順で記述し、必ずK:の行で終了する。ヘッダーの後ろに音符を書かない。',
+    '・各パートは { program: GM音色番号, notes: "ABC形式の音符列" }。program は0〜127の整数。notes は空でない文字列。パートごとに異なる楽器を指定できる。',
+    '・ensembleV1 の各notesに V:、[V:1]、%%MIDI、X:、T:、K:、テンポ指定、コード名の二重引用符を記述しない。声部と楽器の指定はランタイムが自動生成する。',
+    '・ensembleV1 を使用する楽曲には、曲全体のprogramを指定しない。各パートのprogramを使う。',
+    '・コード伴奏が必要な場合は、自動コード伴奏を使用せず、独立した伴奏パートか [CEG]2 のようなABCの和音で記述する。',
+    '・すべてのパートは同じ拍子、調、テンポ、小節数、演奏時間にする。途中から参加する楽器はその時刻まで休符zを置く。途中で演奏を終える楽器も残りの小節を休符で埋める。',
+    '・例: M:4/4、L:1/4なら1小節の長さは4。CDEF|、C2E2|、G4|、z4|、[CEG]4| はそれぞれ1小節。M:4/4、L:1/8なら1小節の長さは8。各パートの各小節を出力前に検算する。',
+    '・曲の反復は原則としてloop:trueで行い、各パートの長さがずれないようにする。パートごとに異なる反復記号や複雑な反復構造を使用しない。',
+    '',
+    '■ 使用できる主な楽器（General MIDI、0始まり）',
+    '・鍵盤: 0 グランドピアノ、1 ブライトピアノ、4 エレクトリックピアノ、6 ハープシコード、8 チェレスタ、10 オルゴール、11 ビブラフォン、12 マリンバ。',
+    '・ギター・ベース: 24 ナイロンギター、25 スチール弦ギター、26 ジャズギター、27 クリーンギター、32 アコースティックベース、33 エレクトリックベース。',
+    '・弦楽器: 40 バイオリン、41 ビオラ、42 チェロ、43 コントラバス、44 トレモロストリングス、45 ピチカート、46 ハープ、48 ストリングスアンサンブル。',
+    '・金管楽器: 56 トランペット、57 トロンボーン、58 チューバ、60 フレンチホルン、61 ブラスセクション。',
+    '・木管楽器: 65 アルトサックス、66 テナーサックス、68 オーボエ、69 イングリッシュホルン、70 ファゴット、71 クラリネット、73 フルート、75 パンフルート。',
+    '・その他: 47 ティンパニ、88〜95 シンセパッド。音色の利用可否は音色データの読み込み環境に依存する。',
+    '',
+    '■ 編成の判断例（ユーザー指定がなければ参考にする）',
+    '・独奏: ピアノ。孤独、回想、静かな夜、独白、人生の決断。',
+    '・二重奏: ピアノ＋チェロ。親子、別れ、温かな会話、郷愁。',
+    '・三重奏: ピアノ＋バイオリン＋チェロ。人間ドラマ、日常からの変化、穏やかな希望。',
+    '・四重奏: 第1バイオリン＋第2バイオリン＋ビオラ＋チェロ。重厚なドラマ、知的な緊張、時代劇、感動的な場面。',
+    '・五重奏: 弦楽四重奏＋ピアノ。物語の転換点、感情の高まり、挑戦。',
+    '・六重奏: ピアノ＋バイオリン＋ビオラ＋チェロ＋コントラバス＋フルート。自然、都市、科学技術、旅、ドキュメンタリー。',
+    '・七重奏: バイオリン2声＋ビオラ＋チェロ＋コントラバス＋ホルン＋フルート。広がりのある映像、歴史、壮大な導入。',
+    '・八重奏: 第1バイオリン＋第2バイオリン＋ビオラ＋チェロ＋コントラバス＋ホルン＋トランペット＋ティンパニ。産業、宇宙、大規模建設、スポーツ、壮大なクライマックスなど。',
+    '・弦楽八重奏を指定された場合は、バイオリン4声＋ビオラ2声＋チェロ2声など、指定された楽器群の中で8パートを編成する。',
+    '',
+    '■ 作曲・編曲の品質要件',
+    '・複数の楽器が同一の旋律を同じ音域で演奏し続ける構成を避ける。主旋律、対旋律、内声、和声、低音、分散和音、リズム、アクセントなど、各パートに音楽的な役割を与える。',
+    '・8重奏でも常に8パートを鳴らす必要はない。休符を活用してパートが順に参加し、クライマックスで豊かに響き、その後に余韻を残すようにする。',
+    '・同じ作品では短い主題や特徴的な音型を共有し、編成、調性、テンポ、音域、伴奏を変えて再登場させる。場面ごとに無関係な音楽を並べない。',
+    '・楽器の自然な音域と奏法を意識する。低音楽器は低音域、ビオラなどは内声、旋律楽器は適切な中高音域を担当させる。',
+    '・低音域の密集和音、すべての楽器の同時連打、過剰な高音、絶え間ない細かい音符を避ける。多重奏では持続音と休符を積極的に使う。',
+    '・セリフが多い場面では編成や音数を抑える。音楽を主役にする場面では旋律、低音、対旋律、和声の動きにメリハリをつける。',
+    '・音量の目安は独奏〜二重奏0.20〜0.32、三〜四重奏0.15〜0.25、五〜六重奏0.12〜0.20、七〜八重奏0.09〜0.17。楽器と音数に応じて調整する。ナレーション中はランタイムが自動的に音量を下げる。',
+    '・スマホ負荷を抑えるため、同じ音色を複数パートで共有してよい。多重奏では原則4〜12小節、1曲の演奏時間は10〜35秒程度を目安とし、過度な音色数や高速な連続音を避ける。',
+    '・同じ編成と主題を再利用できる場面では同じ曲IDを使用する。異なる編成へ切り替える場合は別の曲IDを用意し、既存のクロスフェードを活用する。',
+    '・出力前に各曲のパート数が1〜8、各programが0〜127の整数、全声部の小節数と各小節の拍数が一致、共通ヘッダーが正しいことを確認する。',
     '・ABC文字列はJavaScriptの文字列として正しく書く（改行は \\n で表すか、テンプレート文字列を使う）。ヘッダーは X: T: M: L: Q: K: の順にし、小節線 | と繰り返し |: :| の対応を出力前に確認する。',
     '・長編のパート（extendVideo）でも bgm: { tracks: { ... } } で曲を追加でき、そのパートのシーンで使える。既存の曲IDは上書きしない。',
     '・BGMは視聴者が画面に一度触れてから鳴る。音色データの読み込みに通信が必要で、読み込めない環境ではBGMなしで再生される。動画ファイルへの書き出しにはBGMも収録される。'
 ].join('\n');
 
 function wantsBgmText(instruction, code) {
-    return /BGM|ＢＧＭ|bgm|音楽|劇伴|サントラ|サウンドトラック/i.test(String(instruction || '')) && !/\bbgm\s*:/.test(String(code || ''));
+    const text = String(instruction || '').normalize('NFKC');
+    const musicRequest = /BGM|音楽|劇伴|サントラ|サウンドトラック|独奏|重奏|合奏|楽器編成|オーケストラ|室内楽|弦楽|ピアノ曲|ピアノソロ|アンサンブル|カルテット|クインテット|オクテット|デュオ|トリオ|作曲|編曲/i.test(text);
+    return musicRequest && !/\bbgm\s*:/.test(String(code || ''));
 }
 
 const PRESERVE_TEXT = [
@@ -4888,7 +4999,10 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
         ['[動画の基本設定]', '・画面の形: ' + aspect.text, '・長さ: ' + length.text + '（ナレーション・セリフの読み上げ時間を含めて調整する）'].join('\n'),
         MODE_TEXTS[mode],
         options.sounds ? SOUND_TEXT : '',
-        options.bgm ? BGM_TEXT : '',
+        (options.bgm || wantsBgmText(instruction, '')) ? BGM_TEXT : '',
+        (options.bgm || wantsBgmText(instruction, ''))
+            ? '・音楽について、ユーザーがBGMなし・音楽なし・無音などを明示した場合はその指示を最優先する。楽器・編成・重奏数・曲調の指定がある場合はその内容を優先し、指定がない場合は各場面に最適な独奏〜8重奏を判断する。'
+            : '',
         QUALITY_TEXT,
         RUNTIME_SPEC_TEXT,
         length.split ? PART_SPEC_TEXT : '',
@@ -4921,6 +5035,7 @@ function buildNextPartPrompt(instruction, code, mode) {
         PART_SPEC_TEXT,
         QUALITY_TEXT,
         ...getAudienceTexts(code).filter(text => text !== PART_SPEC_TEXT),
+        ...(wantsBgmText(instruction, code) ? [BGM_TEXT] : []),
         RUNTIME_SPEC_TEXT,
         buildPartOutputText(n),
         FILE_OUTPUT_TEXT,
