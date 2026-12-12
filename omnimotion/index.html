@@ -1236,8 +1236,443 @@ body.ctrl-hidden{cursor:none}
     head: [0, 0, 0], torso: [0, 0, 0], armL: [0.05, 0, 0.12], armR: [0.05, 0, -0.12],
     elbowL: [-0.18, 0, 0], elbowR: [-0.18, 0, 0], legL: [0, 0, 0], legR: [0, 0, 0], kneeL: [0, 0, 0], kneeR: [0, 0, 0]
   };
+  // ============================================================
+  // Portrait Actor v2
+  // 明示指定された俳優だけが使用する独立した高精細モデル。
+  // 従来の俳優・共有ジオメトリ・アニメーションには干渉しない。
+  // ============================================================
+  function portraitActor(id, o) {
+    const g = group({parent:o.parent, position:o.position, rotation:[0,+o.rotationY||0,0], scale:o.scale ?? .93});
+    const node = (parent,x,y,z) => group({parent,position:[x,y,z]});
+    const hips = node(g,0,.97,0), torso = node(hips,0,0,0), head = node(torso,0,.64,0);
+    const J = {torso,head}, B = {}, keys = Object.keys(JOINT_DEFAULTS);
+    const skin = mat('skin',{color:o.skin ?? 0xe3ad87});
+    const hair = mat('hair',{color:o.hair ?? 0x251c1a,roughness:.74});
+    const top = mat('fabric',{color:o.top ?? 0x385575});
+    const pants = mat('fabric',{color:o.bottom ?? 0x292e39});
+    const shoe = mat('rubber',{color:o.shoes ?? 0x191819});
+    const unit = new T.SphereGeometry(1,16,12);
+
+    function oval(parent,m,x,y,z,w,h,d) {
+      return mesh(unit,m,{parent,position:[x,y,z],scale:[w,h,d]});
+    }
+
+    function form(parent,m,profile,depth) {
+      return lathe(profile,m,{parent,segments:20,scale:[1,1,depth]});
+    }
+
+    // 体格と衣服
+    const build = clamp(+o.build||1,.83,1.2);
+    oval(hips,pants,0,.015,0,.153*build,.102,.112);
+    const chest = form(torso,top,[
+      [0,.016],[.155,.016],[.146,.14],[.159,.27],
+      [.186,.39],[.193,.47],[.17,.511],[.069,.561],[0,.56]
+    ],.66);
+    chest.scale.x = build;
+    form(torso,skin,[[.062,.52],[.048,.61],[.053,.69],[0,.7]],.95);
+    form(torso,top,[[.084,.55],[.072,.583],[.057,.587],[.05,.56]],.95);
+    if (o.skirt) form(hips,pants,[[.27,-.37],[.202,-.12],[.16,.05]],.79).scale.x = build;
+
+    // 四肢は肩・肘・手首・股関節・膝・足首で構成する。
+    const sides = ['L','R'];
+    sides.forEach((k,i)=>{
+      const s = i ? -1 : 1;
+      const leg = J['leg'+k] = node(hips,s*.082*build,0,0);
+      const knee = J['knee'+k] = node(leg,0,-.45,0);
+      const foot = J['ankle'+k] = node(knee,0,-.45,0);
+
+      form(leg,pants,[
+        [0,-.49],[.05,-.466],[.059,-.411],[.078,-.17],
+        [.081,-.06],[.071,.038],[0,.063]
+      ],1.15);
+      form(knee,pants,[
+        [0,-.447],[.052,-.442],[.046,-.34],
+        [.06,-.15],[.054,0],[0,.04]
+      ],1.12);
+      oval(foot,shoe,0,-.024,.046,.056,.046,.132);
+      oval(foot,shoe,0,.004,-.012,.052,.052,.066);
+
+      const arm = J['arm'+k] = node(torso,s*.188*build,.473,0);
+      const el = J['elbow'+k] = node(arm,0,-.30,0);
+      const hand = J['wrist'+k] = node(el,0,-.256,0);
+
+      form(arm,top,[
+        [0,-.343],[.043,-.307],[.053,-.14],[.065,-.025],
+        [.057,.021],[.035,.048],[0,.056]
+      ],1.06);
+      form(el,top,[
+        [0,-.26],[.036,-.255],[.038,-.215],
+        [.05,-.085],[.046,.004],[0,.038]
+      ],1);
+
+      oval(hand,skin,0,-.043,0,.023,.058,.042);
+      oval(hand,skin,-s*.014,-.055,.036,.013,.039,.015).rotation.x = -.36;
+      for(let j=0;j<4;j++) {
+        oval(hand,skin,-s*.006,-.105,(j-1.5)*.018,
+          .011,.039+((j===1||j===2) ? .009 : 0),.0095).rotation.z = -s*.16;
+      }
+    });
+
+    // 頭部は高さごとの断面に鼻梁・眼窩・頬を加える。
+    // UVの中央を正面とし、表情を立体表面へ追従させる。
+    const face = node(head,0,0,0);
+    face.scale.x = clamp(+o.faceWidth||1,.86,1.15);
+    const tex = canvasTexture(512,256);
+    tex.encoding = T.LinearEncoding;
+    tex.generateMipmaps = false;
+    tex.minFilter = T.LinearFilter;
+    const c = tex.image.getContext('2d');
+    const iris = '#'+new T.Color(o.iris ?? 0x26170e).getHexString();
+    const skinHex = '#'+skin.color.getHexString();
+
+    // [高さ, 左右半径, 前後半径, 前後中心]
+    const rows = [
+      [0,0,0,.054],
+      [.012,.036,.044,.043],
+      [.032,.054,.061,.029],
+      [.056,.066,.074,.019],
+      [.08,.074,.083,.009],
+      [.1,.081,.091,.001],
+      [.12,.082,.095,-.003],
+      [.14,.083,.097,-.004],
+      [.165,.082,.096,-.006],
+      [.19,.073,.087,-.007],
+      [.21,.055,.067,-.008],
+      [.224,.032,.042,-.008],
+      [.23,0,0,-.008]
+    ];
+    const xyz=[], uv=[], ind=[];
+    const bell = x=>Math.exp(-x*x);
+
+    for(let j=0;j<=56;j++){
+      const y=.23*j/56;
+      let r=1;
+      while(r<rows.length-1 && rows[r][0]<y) r++;
+      const lo=rows[r-1], hi=rows[r], f=(y-lo[0])/(hi[0]-lo[0]);
+      const val=k=>lerp(lo[k],hi[k],f);
+
+      for(let i=0;i<=80;i++){
+        const u=i/80, ang=TAU*(u-.5), x=val(1)*Math.sin(ang);
+        let z=val(3)+val(2)*Math.cos(ang);
+
+        if(Math.abs(ang)<1.5){
+          const dx=Math.abs(x)-.032;
+          z+=bell(x/.012)*(.014*bell((y-.109)/.032)+.019*bell((y-.085)/.011))
+            +.006*bell((Math.abs(x)-.011)/.007)*bell((y-.081)/.006)
+            +bell(dx/.022)*(.006*bell((y-.094)/.017)-.006*bell((y-.12)/.011))
+            +.004*bell(x/.023)*bell((y-.055)/.01);
+        }
+        xyz.push(x,y,z);
+        uv.push(u,j/56);
+        const n=j*81+i;
+        if(i<80&&j<56) ind.push(n,n+1,n+81,n+1,n+82,n+81);
+      }
+    }
+
+    const geo=new T.BufferGeometry();
+    geo.setIndex(ind);
+    geo.setAttribute('position',new T.Float32BufferAttribute(xyz,3));
+    geo.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
+    geo.computeVertexNormals();
+    const surface=mesh(geo,mat('skin',{
+      color:0xffffff,map:tex,roughness:.72
+    }),{parent:face});
+
+    for(const s of [-1,1]) oval(face,skin,s*.08,.103,-.005,.014,.03,.017);
+
+    // 生え際を前後・左右で変化させた頭髪
+    const style=o.hairStyle||'short';
+    if(style!=='none'){
+      const cap=new T.SphereGeometry(1,40,20);
+      const p=cap.attributes.position;
+
+      for(let i=0;i<p.count;i++){
+        const a=Math.atan2(p.getX(i),p.getZ(i));
+        const front=smooth((Math.cos(a)-.35)/.44);
+        const v=Math.acos(clamp(p.getY(i),-1,1))/Math.PI;
+        const b=v*(2.33-front*(1.24+.09*Math.sin(3*a))+.04*Math.cos(7*a));
+        p.setXYZ(i,
+          .091*Math.sin(a)*Math.sin(b),
+          .124+.122*Math.cos(b),
+          -.006+.108*Math.cos(a)*Math.sin(b)
+        );
+      }
+
+      cap.computeVertexNormals();
+      mesh(cap,hair,{parent:face});
+
+      if(style==='long'||style==='bob'){
+        const h=style==='long'?.175:.093;
+        oval(face,hair,0,.158-h,-.069,.093,h,.052);
+        for(const s of [-1,1]) {
+          oval(face,hair,s*.078,.166-h,-.019,.021,h,.055);
+        }
+      }
+    }
+
+    // 表情パラメータの正本。表情と発話、視線を独立して合成する。
+    let smile=0,brow=0,tilt=0,wide=0,jaw=0,gazeX=0,gazeY=0,last='';
+
+    function paint(blink,open,round,x,y){
+      const stamp=[smile,brow,tilt,wide,blink,open,round,x,y]
+        .map(v=>Math.round(v*40)).join(',');
+      if(stamp===last) return;
+      last=stamp;
+
+      c.fillStyle=skinHex;
+      c.fillRect(0,0,512,256);
+      c.save();
+      c.translate(256,128);
+
+      function dot(x,y,w,h,color){
+        c.fillStyle=color;
+        c.beginPath();
+        c.ellipse(x,y,w,h,0,0,TAU);
+        c.fill();
+      }
+
+      function arc(x,y,cx,cy,ex,ey,width,color){
+        c.beginPath();
+        c.moveTo(x,y);
+        c.quadraticCurveTo(cx,cy,ex,ey);
+        c.lineWidth=width;
+        c.strokeStyle=color;
+        c.stroke();
+      }
+
+      c.lineCap='round';
+
+      for(const s of [-1,1]){
+        c.save();
+        c.scale(s,1);
+
+        // 頬と鼻孔の陰影
+        const blush=c.createRadialGradient(44,27,1,44,27,30);
+        blush.addColorStop(0,'rgba(177,55,46,.18)');
+        blush.addColorStop(1,'rgba(177,55,46,0)');
+        dot(44,27,31,24,blush);
+        dot(10,41,3.4,1.6,'rgba(72,29,22,.48)');
+
+        // 眼裂・虹彩・瞳孔・反射光
+        c.translate(33,-5);
+        const h=(1-blink)*(1+.48*wide-.24*Math.max(0,smile));
+        c.save();
+        c.beginPath();
+        c.moveTo(-16,1);
+        c.quadraticCurveTo(0,-12*h,17,-1);
+        c.quadraticCurveTo(0,9*h,-16,1);
+        c.clip();
+
+        c.fillStyle='#ede6dc';
+        c.fillRect(-20,-20,40,40);
+        const ix=s*x*7, iy=-y*4-1;
+        dot(ix,iy,6.7,6.7,iris);
+        dot(ix,iy,3.6,3.6,'#171318');
+        dot(ix-2*s,iy-2,1.35,1.35,'#fff');
+        c.restore();
+
+        // 上下まぶたと二重の線
+        arc(-16,1,0,-12*h,17,-1,1.65,'#412923');
+        arc(-15,2,0,10*h,16,0,.85,'rgba(90,42,32,.55)');
+        arc(-14,-2,0,-13*h-5,16,-4,1,'rgba(96,46,35,.35)');
+
+        // 眉の高さと傾き
+        c.translate(0,-19-8*brow);
+        c.rotate(tilt*.31);
+        c.fillStyle='#'+hair.color.getHexString();
+        c.beginPath();
+        c.moveTo(-19,1);
+        c.quadraticCurveTo(4,-9,23,3);
+        c.quadraticCurveTo(6,-2,-18,6);
+        c.fill();
+        c.restore();
+      }
+
+      // 口角・唇・口腔・発話時の歯
+      c.translate(0,66);
+      const w=27+5*smile-8*round;
+      const corner=-8*smile, gap=16*open;
+
+      c.fillStyle='rgba(141,52,48,.67)';
+      c.beginPath();
+      c.moveTo(-w,corner);
+      c.quadraticCurveTo(-7,-8,0,-4);
+      c.quadraticCurveTo(7,-8,w,corner);
+      c.quadraticCurveTo(0,12+gap*1.8,-w,corner);
+      c.fill();
+
+      c.fillStyle='#421f22';
+      c.beginPath();
+      c.moveTo(-w,corner);
+      c.quadraticCurveTo(0,-corner-1,w,corner);
+      c.quadraticCurveTo(0,2*gap-corner+1,-w,corner);
+      c.fill();
+
+      if(open>.24) {
+        arc(-w*.59,corner*.35+1,0,2-corner*.35,w*.59,corner*.35+1,2,'#eee0cf');
+      }
+
+      c.restore();
+      tex.needsUpdate=true;
+    }
+
+    const target=new V3();
+    let aimed=false, stride=0, phase=0;
+    const limit=v=>clamp(+v||0,-1,1);
+
+    const a={
+      cast:String(id||''),
+      group:g,
+      joints:J,
+      head,
+      chest,
+      surface,
+      base:B,
+      talk:0,
+      gesture:o.gesture!==false,
+
+      expression(p={}){
+        smile=limit(p.smile);
+        brow=limit(p.brow);
+        tilt=limit(p.tilt);
+        wide=limit(p.wide);
+        jaw=Math.max(0,limit(p.jaw));
+        return a;
+      },
+
+      gaze(x,y){
+        gazeX=limit(x);
+        gazeY=limit(y);
+        return a;
+      },
+
+      lookAt(point){
+        const v=toV3(point,null);
+        aimed=!!v;
+        if(v) target.copy(v);
+        else B.head.fill(0);
+        return a;
+      },
+
+      pose(p={}){
+        for(const k of keys) if(Array.isArray(p[k])){
+          if(k==='head') aimed=false;
+          for(let i=0;i<3;i++) B[k][i]=+p[k][i]||0;
+        }
+        return a;
+      },
+
+      resetPose(){
+        for(const k of keys) B[k]=JOINT_DEFAULTS[k].slice();
+        stride=0;
+        aimed=false;
+        return a;
+      },
+
+      // 足首の目標位置から股関節・膝角度を逆算する。
+      // 標準歩幅は片足1歩0.45m、1周期0.90m（scale=1）。
+      walk(rad,amount=1){
+        phase=Number.isFinite(rad)?rad:0;
+        stride=clamp(+amount||0,0,1);
+        hips.position.y=.97-.035*stride*Math.cos(phase)**2;
+
+        for(let i=0;i<2;i++){
+          const k=sides[i];
+          const u=((phase/TAU+i*.5)%1+1)%1;
+          const v=Math.max(0,2*u-1);
+          const lift=Math.sin(Math.PI*v)**2;
+          const z=.225*stride*(u<.5?1-4*u:2*smooth(v)-1);
+          const d=hips.position.y-.07-.095*stride*lift;
+          const bend=2*Math.acos(clamp(Math.hypot(d,z)/.9,0,1));
+
+          B['leg'+k][0]=-Math.atan2(z,d)-bend/2;
+          B['knee'+k][0]=bend;
+          B['arm'+k][0]=.05+z*1.35;
+          B['elbow'+k][0]=-.18-.18*stride*lift;
+        }
+        return a;
+      }
+    };
+
+    const local=new V3(), inv=new T.Matrix4();
+    const seed=(actors.length*2.39+1.1)%6;
+
+    // 従来のアニメーション時計とは独立して再生時刻から算出する。
+    a.updatePortrait=function(speaker){
+      const t=(curScene()?.start||0)+player.wall, q=t+seed;
+      const line=curLine();
+      const speaking=player.playing
+        ? speaker===a.cast&&!!speaker
+        : !!line&&line.who===a.cast&&player.sceneT<line.end;
+      const elapsed=line?player.sceneT-line.start+player.hold:0;
+      const talk=a.talk=speaking?smooth(elapsed/.12):0;
+
+      // 呼吸・歩行時の上下動・肩の回旋
+      const breath=Math.sin(t*1.59+seed)*.009;
+      chest.scale.set(build*(1+breath*.4),1+breath*.5,.66*(1+breath));
+      hips.position.y=.97-.035*stride*Math.cos(phase)**2;
+      const swing=stride*Math.cos(phase);
+
+      head.rotation.order='YXZ';
+      for(const k of keys) J[k].rotation.fromArray(B[k]);
+
+      torso.rotation.y+=.082*swing;
+      torso.rotation.z+=.025*stride*Math.sin(phase)+breath*.42;
+      for(const k of sides) {
+        J['ankle'+k].rotation.x=-stride*(B['leg'+k][0]+B['knee'+k][0]);
+      }
+
+      // 発話のアクセントに合わせた腕・肘・手首
+      const beat=talk*(.5+.5*Math.sin(3.3*t+seed))**2;
+      if(a.gesture){
+        J.armR.rotation.x-=.19*beat;
+        J.elbowR.rotation.x-=.48*beat;
+        J.wristR.rotation.z=.16*beat;
+      }
+
+      // 視線の一部を眼球、残りを首で受け持つ。
+      let ex=0,ey=0;
+      if(aimed){
+        torso.updateWorldMatrix(true,false);
+        local.copy(target).applyMatrix4(inv.copy(torso.matrixWorld).invert());
+        local.y-=.755;
+
+        const yaw=Math.atan2(local.x,local.z);
+        const pitch=-Math.atan2(local.y,Math.hypot(local.x,local.z));
+        const hy=clamp(.76*yaw,-1,1);
+        const hx=clamp(.77*pitch,-.53,.53);
+
+        head.rotation.set(hx,hy,0,'YXZ');
+        ex=(yaw-hy)*2.4;
+        ey=(hx-pitch)*3;
+      }
+
+      head.rotation.x+=.041*beat+breath;
+      head.rotation.y-=.044*swing;
+
+      // まばたきは閉じる時間より開く時間を長くする。
+      const cycle=q%(3.35+seed*.19);
+      const blink=smooth(cycle/.065)*(1-smooth((cycle-.065)/.112));
+
+      // 発話に連動した近似的な口形。音素解析には依存しない。
+      const open=Math.max(jaw,talk*(.12+.71*Math.abs(Math.sin(q*15)*Math.cos(q*5.4))));
+      paint(
+        blink,
+        open,
+        talk*(.5+.5*Math.sin(q*9)),
+        limit(ex+gazeX+.045*Math.sin(q*2)),
+        limit(ey+gazeY)
+      );
+    };
+
+    a.resetPose().expression(o.expression||{});
+    actors.push(a);
+    return a;
+  }
+
   function actor(castId, o) {
     o = o || {};
+    if (o.model === 'portraitV2') return portraitActor(castId, o);
     const G = getActorGeo();
     const skinM = mat('skin', { color: o.skin != null ? o.skin : 0xf1c7a5 });
     const topM = mat('fabric', { color: o.top != null ? o.top : 0x3d5a80 });
@@ -1323,6 +1758,17 @@ body.ctrl-hidden{cursor:none}
     const speaker = activeSpeaker();
     for (let i = 0; i < actors.length; i++) {
       const a = actors[i];
+      if (typeof a.updatePortrait === 'function') {
+        if (!a.portraitBroken) {
+          try {
+            a.updatePortrait(speaker);
+          } catch (e) {
+            a.portraitBroken = true;
+            reportError('高精細俳優「' + a.cast + '」の更新エラー: ' + errText(e));
+          }
+        }
+        continue;
+      }
       const talking = !!speaker && speaker === a.cast;
       a.talk += ((talking ? 1 : 0) - a.talk) * Math.min(1, pdt * 9);
       a.blinkT -= pdt;
@@ -3235,6 +3681,7 @@ const INSTRUCTION_EXAMPLES = Object.freeze({
         { label: '🎥 カメラワーク強化', text: 'カメラワークをもっと映画的にして。ショットの大きさと角度に変化をつけ、動きに加減速をつけて' },
         { label: '🎞 場面転換を演出', text: '場面転換を内容に合わせて使い分け、つながりが自然で印象に残るようにして' },
         { label: '🗣 会話を自然に', text: 'セリフをもっと自然な話し言葉にして、間や相づち、感情の変化を加えて' },
+        { label: '🎭 人物を高精細化', text: '主要人物をportraitV2またはそれ以上に精密な独自3D造形へ移行してください。年齢・体格・顔立ち・髪・衣装・指先・小道具を作り込み、表情、視線、まばたき、呼吸、重心移動、歩行、会話中の身振り、聞き手の反応を自然にしてください。表情は連続的に変化させ、動作の予備動作と余韻を表現してください。既存人物の個性・話者ID・声・脚本・シーン構成を維持し、人物の寸法変更に必要なカメラと装飾の位置だけ調整してください。スマホ性能予算を守り、シーク時にも同じ演技が再現されるようにしてください。' },
         { label: '⏱ テンポ改善', text: '冗長な部分を削り、見せ場に時間を使ってテンポよくして' },
         { label: '📱 軽量化', text: '見た目の品質を保ったまま、スマホでよりなめらかに再生できるよう軽量化して' },
         { label: '🎼 BGMを追加', text: '場面ごとの雰囲気に合わせて、abcjs のBGMを追加して。各シーンの感情・テンポ・場所に合わせて曲を作り分け、同じ雰囲気の場面では同じ曲を続け、セリフの邪魔にならない音量にして' }
@@ -3341,8 +3788,27 @@ const RUNTIME_SPEC_TEXT = [
     '・ctx.shadowArea(center, radius) → 影の範囲を撮影場所に合わせる（既定は原点の付近）',
     '・ctx.showOnly(obj, ...) → root 直下の子のうち指定したものだけ表示。場所ごとのセットを setup で別の Group に作り、各シーンの enter で切り替える',
     '・ctx.canvasTexture(w, h, (g2d, w, h)=>{}) / ctx.label(text, { size: 高さm, color, bg, serif, position, parent }) → 3D空間の看板文字',
-    '・ctx.actor(castId, { position, rotationY, scale, skin, hair, hairStyle: "short"|"long"|"bob"|"none", top, bottom, shoes, skirt, gesture, parent }) → 人物（身長約1.7m、正面は+z方向、position は足元）。castId の話者が話している間、口・頭・手が自動で動く。',
-    '    戻り値: .group / .pose({ head, torso, armL, armR, elbowL, elbowR, legL, legR, kneeL, kneeR }) 各 [x,y,z] ラジアン（腕・脚の x は負で前へ振る、armL の z は正・armR の z は負で外へ開く）/ .resetPose() / .walk(位相, 振れ幅)（歩きの手足。位置の移動は group.position で行う）/ .lookAt([x,y,z])（頭を向ける）',
+    '■ 人物・俳優（ctx.actor）',
+    '・ctx.actor(castId, { model, position, rotationY, scale, skin, hair, hairStyle: "short"|"long"|"bob"|"none", top, bottom, shoes, skirt, gesture, parent }) → 人物。正面は+z方向、position は足元。castId を cast の話者IDと一致させる。',
+    '・model を省略すると従来モデル。既存作品の人物描写を維持するため、修正依頼で人物の変更を明示されていない場合は model を変更しない。',
+    '・新規作品の主要人物には原則 model:"portraitV2" を明示する。立体的な顔、鼻梁、頬、顎、眼窩、虹彩、眉、唇、指、手首、足首と表情・視線・歩行制御を持つ。',
+    '・共通API: .group / .pose({ head, torso, armL, armR, elbowL, elbowR, legL, legR, kneeL, kneeR }) 各 [x,y,z] ラジアン / .resetPose() / .walk(位相, 振れ幅) / .lookAt([x,y,z])。腕・脚の x は負で前へ振る。armL の z は正・armR の z は負で外へ開く。',
+    '■ portraitV2 専用仕様（従来モデルには使用禁止）',
+    '・生成例: const a=ctx.actor("ken",{model:"portraitV2",position:[0,0,0],rotationY:0,scale:0.93,build:1.05,faceWidth:0.96,skin:0xe3ad87,hair:0x251c1a,hairStyle:"short",iris:0x302017,top:0x303f52,bottom:0x242631});',
+    '・身長は約1.84×scale m、目の高さは約1.73×scale m。既定scale=0.93。身長や体格を人物ごとに変える。build は体格0.83〜1.20、faceWidth は顔幅0.86〜1.15、iris は虹彩の色。',
+    '・a.expression({smile,brow,tilt,wide,jaw}) で顔の表情を連続制御。指定していない項目は中立に戻る。各値は毎フレームの絶対値。戻り値は俳優自身。',
+    '・smile は -1〜1（口角を下げる〜笑顔）、brow は -1〜1（眉を下げる〜上げる）、tilt は -1〜1（眉尻を上げる〜下げる）、wide は -1〜1（目を細める〜見開く）、jaw は0〜1（口の最低開き量）。',
+    '・表情例: 中立 expression({})、微笑 expression({smile:0.48,wide:-0.12})、喜び expression({smile:0.9,brow:0.25,wide:-0.3})、悲しみ expression({smile:-0.5,brow:0.18,tilt:0.7,wide:-0.25})。',
+    '・表情例: 怒り expression({smile:-0.35,brow:-0.65,tilt:-0.75,wide:-0.15})、驚き expression({brow:0.8,wide:0.9,jaw:0.42})、緊張 expression({smile:-0.15,brow:-0.3,tilt:-0.25,wide:0.18})。',
+    '・a.gaze(x,y) は首から独立した視線の微調整。各-1〜1。x正で人物のローカル+x方向、y正で上。a.gaze(0,0) で解除。a.lookAt([x,y,z]) はワールド座標を首と目で追う。a.lookAt(null) で解除。',
+    '・a.pose({head:[...]}) を指定すると自動注視を解除する。注視中に腕だけを動かすときは head を指定しない。',
+    '・a.resetPose() は基本姿勢・歩行・注視をリセット。表情と眼球の微調整は独立している。各シーンの enter で必要に応じ a.resetPose().expression({}).gaze(0,0) を行う。',
+    '・a.walk(phase,amount) は足の接地と膝角度を逆算する。phase はラジアン、amount は0〜1。1周期の前進距離は0.90×amount×scale m。位置は自動移動しないため進行距離と位相を一致させる。',
+    '・歩行例: const d=t*1.05; a.group.position.z=z0+d; a.walk(d*ctx.TAU/(0.90*a.group.scale.x),1); 正面+z方向の例。回転時は進行方向も合わせる。停止時は resetPose() または walk(0,0)。',
+    '・発話中の口・まばたき・呼吸・小さなうなずきは自動。音声の音素解析は行わず発話状態による近似。gesture:false で自動の腕・手首動作を止め、手作業や小道具を持つ演技に使う。',
+    '・a.joints.wristL / wristR は手首、ankleL / ankleR は足首、a.head は頭、a.joints.torso は胴、a.surface は顔のMesh。眼鏡、帽子、襟、胸ポケット、ネクタイ、持ち物などを物語に応じてこれらの子として追加できる。顔の材質とmapは表情制御で使用するため上書きしない。',
+    '・portraitV2 は1人約32〜36Mesh、約2万〜2.2万三角形。スマホでは主要人物2〜4人を目安にし、全体の性能予算を優先。遠景の群衆は従来モデルまたは軽量な自作造形を使う。人物はsetupで一度だけ生成し、シーン間で再利用する。',
+    '・既存人物を高精細化するときは、従来人物の独自装飾・子Mesh・頭位置・足元・カメラを確認し、必要な座標だけ調整する。従来の .eyes や .mouth の直接操作は portraitV2 では expression と gaze に置き換える。',
     '・ctx.drawText(g, text, x, y, { size, color, align, baseline, weight, serif, stroke, alpha, shadow }) → 2Dレイヤーの文字',
     '・ctx.clamp / ctx.lerp / ctx.smooth / ctx.ease(name, t) / ctx.range(t, a, b, ease) → t が a から b へ進む割合（0〜1、ease 適用）',
     '・ctx.sound.play(name, { volume, pitch }) / ctx.sound.loop(name, { volume }) → { setVolume, stop } / ctx.sound.define(name, { duration, loop, layers: [ { wave: "sine"|"square"|"sawtooth"|"triangle" または noise: "white"|"pink"|"brown", freq, gain, envelope: { attack, decay, sustain, release }, pitchTo, filter: { type, freq, q } } ] })',
@@ -3360,6 +3826,15 @@ const QUALITY_TEXT = [
     '・カメラワーク: ドリーイン、クレーン、周回、パン、ティルト、プッシュイン、手持ち風の揺れ（shake）を、感情と情報の流れに合わせて使い分ける。動きは ease で加減速させ、target は必ず被写体に向ける。',
     '・場面転換: 時間経過は dissolve/fade、場所の切り替えは wipe/slide、驚き・衝撃は flash/whiteout/glitch、視点の集中は iris/zoom、会話の流れは cut。全シーンを同じ転換にしない。',
     '・美術: ctx.sky・ctx.fog・照明（ctx.lights・PointLight・SpotLight）で時間帯と空気感を作る。被写体は lathe・tube・extrude・instances でディテールを作り込み、箱の寄せ集めで済ませない。材質を描き分ける。',
+    '・人物造形: 新規作品で人物が重要な場合は portraitV2 を基本とし、人物ごとに身長・体格・顔幅・髪・肌・虹彩・衣装・小道具を設計する。登場人物の年齢・職業・時代・生活状況が外見から伝わるようにする。',
+    '・人物の独自造形: 既成の俳優APIだけで表現できない場合、Three.js r128 の BufferGeometry、頂点変形、独自UV、CanvasTexture、骨格や関節の階層構造を使って作品専用の人物を実装してよい。外部素材や追加ライブラリには依存しない。',
+    '・人物の演技: 各シーンで人物の目的・感情・注視対象・重心・手の位置を考え、表情と身体の変化を時間軸に沿って設計する。全員を同じ振幅・周期で動かさない。',
+    '・表情演出: 発言の前後で眉、目の開き、口角、視線を段階的に変える。表情は ctx.range や ctx.smooth で0.2〜1.2秒程度かけて移行し、驚き以外は急に切り替えない。',
+    '・非言語演技: 聞き手にも、視線を落とす、少し考える、相手を見返す、口元を緩める、うなずくなど意味のある反応を入れる。発話する人物だけが動く構成を避ける。',
+    '・身体動作: 動作には予備動作、主動作、余韻を持たせる。視線、首、肩、胴、腕の開始時刻を少しずつずらす。歩行時は歩幅と移動速度、座位では椅子の高さと膝・足元、作業時は手と道具の位置を合わせる。',
+    '・人物撮影: 顔を映す場面は目の高さを計算し、正面だけでなく斜め30〜45度、横顔、肩越しを使い分ける。顔の造形が読める柔らかい主光・補助光・輪郭光とし、眉や眼窩が真っ黒になる逆光を避ける。',
+    '・人物の一貫性: 同じ人物は全シーンで造形を共有し、衣装・顔・髪型・身長を理由なく変えない。シーンの途中へシークしても、その時点の表情・姿勢・位置が再現されるようにする。',
+    '・既存動画の修正時は、人物の高精細化を依頼されていない限り、従来の人物モデル・造形方式・演技を維持する。',
     '・2Dレイヤー: 図解・数値・地図・テロップは scene.draw で描き、色・余白・出入りのアニメーションまで整える。',
     '・色と章立て: grade（tint・vignette・grain）でシーンの感情を表す。titleCard で題名・章・人物紹介・場所を見せる。',
     '・スマホ性能予算: 三角形合計30万以下、Mesh 400個以下（多数の同形状は instances）、パーティクル合計5000以下、canvasTexture は1024px以下。update・draw の中で毎フレーム new（Vector3・配列など）をしない。',
@@ -3441,6 +3916,8 @@ function wantsBgmText(instruction, code) {
 const PRESERVE_TEXT = [
     '[既存の構成の維持]',
     '・cast の話者ID・声の割り当て（voice・pitch・rate・lang）と、ctx.actor との結びつきは、指示がない限り変えない。新しいセリフも既存の話者の設定を使う。',
+    '・既存の俳優のmodel指定、独自造形、体格、衣装、装飾、演技方法は維持する。人物の高精細化やモデル変更を明示して依頼された場合だけ、対象人物をportraitV2または独自の高精細造形へ移行する。',
+    '・続きのパートで既存人物を再登場させる場合は、その俳優をctx.dataから再利用し、元の人物モデルに存在するAPIだけを呼び出す。',
     '・シーンの id と順序、カメラの設計意図は、指示がない限り保つ。'
 ].join('\n');
 
