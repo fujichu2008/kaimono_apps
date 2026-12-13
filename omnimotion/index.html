@@ -453,6 +453,19 @@
         <button type="button" class="run-menu-item" onclick="closeRunMenu(); redoSnapshot()">⏩ 「戻す」をやり直す</button>
         <button type="button" class="run-menu-item" onclick="closeRunMenu(); reloadFrame()">↻ 再読み込み</button>
         <button type="button" class="run-menu-item" onclick="closeRunMenu(); openSampleModal()">🧪 サンプルを開く</button>
+        <div id="cpu-resolution-box" style="grid-column:1/-1;padding:10px;border:1px solid #55515a;border-radius:10px;background:#202024;" hidden>
+            <label for="cpu-resolution-select" style="display:block;font-size:12px;font-weight:700;color:#f1d08f;margin-bottom:8px;">🧮 全編C++・再生解像度</label>
+            <select id="cpu-resolution-select" onchange="setCpuResolution(this.value)" style="width:100%;min-height:46px;padding:8px 10px;border-radius:8px;border:1px solid #666;background:#35353b;color:#fff;font-size:16px;">
+                <option value="0">自動（従来設定・推奨）</option>
+                <option value="0.25">25%　最軽量</option>
+                <option value="0.375">37.5%　軽量</option>
+                <option value="0.5">50%　標準</option>
+                <option value="0.75">75%　高精細</option>
+                <option value="1">100%　最高画質</option>
+            </select>
+            <div id="cpu-resolution-note" style="margin-top:8px;color:#aebdd0;font-size:11px;line-height:1.65;"></div>
+            <div style="margin-top:4px;color:#999;font-size:10px;line-height:1.5;">再生中の描画解像度を変更します。停止・録画時は100%。設定はこの端末に記憶されます。</div>
+        </div>
         <div class="run-menu-section">書き出し</div>
         <button type="button" class="run-menu-item film" onclick="closeRunMenu(); startVideoRecording()">🎥 動画ファイルに書き出す</button>
         <button type="button" class="run-menu-item" onclick="closeRunMenu(); downloadStandaloneHtml()">📄 HTMLで書き出す</button>
@@ -4614,6 +4627,9 @@ body.ctrl-hidden{cursor:none}
     if (d.type === 'capture_thumb') { if (!renderer) { post('thumb', { dataUrl: '' }); return; } thumbPending = true; }
     else if (d.type === 'record_start') { if (!renderer) { post('record_error', { message: '動画の準備ができていません' }); return; } startRecording(); }
     else if (d.type === 'record_stop') stopRecording();
+    else if(d.type==='cpu_resolution'&&filmCPU){
+      cpuScaleChoice=normalizeCpuScale(d.value);
+    }
   });
   const perf = { frames: 0, time: 0, shadowsOff: false };
   function perfTick(raw) {
@@ -4680,6 +4696,15 @@ body.ctrl-hidden{cursor:none}
   let firstFrame = true;
   let globalUpdateBroken = false;
   let filmCPU=null,filmFailed=false;
+
+  // 全編C++の通常再生専用倍率。0は従来の自動調整。
+  const cpuScaleOptions=[0,.25,.375,.5,.75,1];
+  function normalizeCpuScale(value){
+    const n=Number(value);
+    return cpuScaleOptions.includes(n)?n:0;
+  }
+  let cpuScaleChoice=0;
+
   function filmType(g,s,w,h){
     const list=s.def.typography;
     if(!Array.isArray(list))return;
@@ -4732,21 +4757,24 @@ body.ctrl-hidden{cursor:none}
     let slow=0,fast=0,filtered=null,luma=null;
     let atlasKey=null,atlasScene=null,blurRow=null;
 
-    // Native CPU Quality V3
-    // 画質を優先し、出力解像度の100%から開始する。
-    // 持続的な高負荷時だけ小幅に解像度を調整する。
+    // Native CPU Quality V3.1
+    // 自動設定は従来のV2と同じ倍率・負荷判定を使用する。
+    // 固定倍率では自動調整を行わない。
+    cpuScaleChoice=normalizeCpuScale(window.__OMNI_CPU_SCALE__);
+
     const cpuQualityConfig=Object.freeze({
       levels:Object.freeze([
-        .875,.9375,1
+        .25,.3125,.375,.4375,.5,
+        .5625,.625,.75,.875,1
       ]),
-      initialLevel:2,
-      emaWeight:.09,
-      maxSampleMs:300,
-      downMs:100,
-      upMs:58,
-      downFrames:24,
-      upFrames:24,
-      warmupFrames:12,
+      initialLevel:4,
+      emaWeight:.12,
+      maxSampleMs:150,
+      downMs:37,
+      upMs:19,
+      downFrames:6,
+      upFrames:48,
+      warmupFrames:5,
       reportInterval:1000
     });
 
@@ -4767,7 +4795,8 @@ body.ctrl-hidden{cursor:none}
       lastPlayback:'',
       lastReport:'',
       lastAA:null,
-      lastDrawMode:''
+      lastDrawMode:'',
+      choice:-1
     };
 
     function resetCpuLoad(){
@@ -4800,9 +4829,9 @@ body.ctrl-hidden{cursor:none}
 
       if(++q.samples<cfg.warmupFrames)return;
 
-      q.slowFrames=q.average>cfg.downMs&&cost>85
+      q.slowFrames=q.average>cfg.downMs&&cost>30
         ?q.slowFrames+1:0;
-      q.fastFrames=q.average<cfg.upMs&&cost<72
+      q.fastFrames=q.average<cfg.upMs&&cost<27
         ?q.fastFrames+1:0;
 
       if(q.slowFrames>=cfg.downFrames&&q.level>0){
@@ -4824,29 +4853,52 @@ body.ctrl-hidden{cursor:none}
       const mode=recording?'record':
         player.playing?'play':'still';
 
-      if(q.lastManaged!==managed||q.lastMode!==mode||previous!==s){
+      if(q.lastManaged!==managed||q.lastMode!==mode||q.choice!==cpuScaleChoice){
         resetCpuLoad();
         resetCpuMeasurement(now);
         slow=fast=0;
-        q.level=cpuQualityConfig.initialLevel;
-        renderScale=ceiling;
+
+        if(q.lastManaged!==managed||q.choice!==cpuScaleChoice){
+          q.level=cpuQualityConfig.initialLevel;
+        }
+
+        if(q.choice!==cpuScaleChoice){
+          q.lastPlayback='';
+          q.lastReport='';
+        }
+
+        q.choice=cpuScaleChoice;
         q.lastManaged=managed;
         q.lastMode=mode;
+        q.lastDrawMode='';
+        renderScale=ceiling;
       }
 
+      // 一時停止、プレビュー、録画は出力解像度を維持。
       if(mode!=='play'){
         renderScale=ceiling;
         slow=fast=0;
         return;
       }
 
+      // 明示的に選択された倍率を優先する。
+      if(q.choice>0){
+        renderScale=ceiling*q.choice;
+        return;
+      }
+
+      // 本体管理作品は従来の自動調整。
       if(managed){
         renderScale=ceiling*
           cpuQualityConfig.levels[q.level];
         return;
       }
 
-      renderScale=clamp(renderScale,.875*ceiling,ceiling);
+      // 従来作品は元の倍率制御を使用する。
+      if(previous!==s||lastQuality!==1){
+        renderScale=ceiling;
+        slow=fast=0;
+      }
     }
 
     // 任意の作品側診断API。
@@ -4919,13 +4971,25 @@ body.ctrl-hidden{cursor:none}
             ?q.fps>0?q.fps.toFixed(1):'計測中'
             :'停止中'
         ),
-        '解像度管理　'+(managed?'本体管理 V3・画質優先':'従来互換・画質優先'),
+        '解像度管理　'+(managed?'本体管理':'従来互換'),
+        '再生設定　'+(
+          cpuScaleChoice>0
+            ?(cpuScaleChoice*100)+'% 固定'
+            :'自動（従来設定）'
+        ),
         'AA　'+(
           sourceAA?'作品側を優先':
           w<3||h<3?'小画像のため省略':
-          '本体・方向適応型 V3＋微細ノイズ低減'
+          !active||cpuScaleChoice===1
+            ?'高画質 V3＋微細ノイズ低減'
+            :'標準 V2'
         ),
-        '画質方針　高精細・解像度下限87.5%',
+        '解像度制御　'+(
+          !active?'停止・録画時100%':
+          cpuScaleChoice>0?'固定倍率':
+          managed?'25〜100%で自動調整':
+          '80〜100%で自動調整'
+        ),
         'quality　'+(
           typeof e.quality==='function'
             ?quality:'未実装（要求値 '+quality+'）'
@@ -5028,6 +5092,9 @@ body.ctrl-hidden{cursor:none}
       if(sourceAA||w<3||h<3)return filtered;
 
       const Y=luma,abs=Math.abs;
+      const highQuality=
+        cpuQualityState.lastMode!=='play'||
+        cpuScaleChoice===1;
 
       // 整数演算による輝度変換。
       for(let i=0,j=0;i<w*h;i++,j+=4){
@@ -5044,9 +5111,11 @@ body.ctrl-hidden{cursor:none}
           const hi=Math.max(c,l,r,u,b);
           const span=hi-Math.min(c,l,r,u,b);
 
-          // 低コントラスト領域の微細な粒状ノイズを低減する。
-          // チャンネルごとの色差も確認し、色境界の混入を抑制。
-          if(span<22){
+          // 通常再生は従来の軽量な判定を使用する。
+          if(!highQuality&&span<Math.max(12,hi*.09))continue;
+
+          // 最高画質・停止・録画時だけ微細ノイズ低減を適用。
+          if(highQuality&&span<22){
             const mix=.68*Math.min(1,(22-span)/10);
             const row=4*w;
             const base=4*i;
@@ -5108,47 +5177,63 @@ body.ctrl-hidden{cursor:none}
           const pos=vertical?y:x;
           const size=vertical?h:w;
 
-          // 接線方向の最大6画素先まで探索する。
-          // 電線、レール、屋根、建物などの浅い傾斜を補正。
-          // 遠い段差ほど寄与率を下げ、過剰なぼけを抑える。
-          for(let dist=2;dist<=6&&step<span*.8;dist++){
-            const off=dist*t;
+          if(highQuality){
+            // 最高画質時は6画素先まで探索する。
+            for(let dist=2;dist<=6&&step<span*.8;dist++){
+              const off=dist*t;
 
-            const left=pos>=dist
-              ?Math.max(
-                sign*(Y[i-off]-c),
-                sign*(Y[j]-Y[j-off])
-              ):0;
+              const left=pos>=dist
+                ?Math.max(
+                  sign*(Y[i-off]-c),
+                  sign*(Y[j]-Y[j-off])
+                ):0;
 
-            const right=pos+dist<size
-              ?Math.max(
-                sign*(Y[i+off]-c),
-                sign*(Y[j]-Y[j+off])
-              ):0;
+              const right=pos+dist<size
+                ?Math.max(
+                  sign*(Y[i+off]-c),
+                  sign*(Y[j]-Y[j+off])
+                ):0;
 
-            step=Math.max(
-              step,
-              (7-dist)/7*Math.max(left,right)
+              step=Math.max(
+                step,
+                (7-dist)/7*Math.max(left,right)
+              );
+            }
+          }else if(!step&&pos>=2&&pos+2<size){
+            // 通常再生は従来の2画素探索。
+            step=.45*Math.max(
+              0,
+              sign*(Y[i-2*t]-c),
+              sign*(Y[i+2*t]-c),
+              sign*(Y[j]-Y[j-2*t]),
+              sign*(Y[j]-Y[j+2*t])
             );
           }
 
           if(!step)continue;
 
-          // 細線そのものと、その隣接画素を別々に保護する。
           const thin=a*z>0&&
             Math.min(abs(a),abs(z))>span*.45;
 
-          const cross=vertical?x:y;
-          const limit=vertical?w:h;
+          let f;
 
-          const nearThin=cross>=2&&cross+2<limit&&
-            abs(Y[j+k]-c)<span*.25;
+          if(highQuality){
+            const cross=vertical?x:y;
+            const limit=vertical?w:h;
 
-          const strength=thin?.14:nearThin?.08:.36;
+            const nearThin=cross>=2&&cross+2<limit&&
+              abs(Y[j+k]-c)<span*.25;
 
-          const f=strength
-            *Math.min(1,step/span)
-            *Math.min(1,(span-20)/42);
+            const strength=thin?.14:nearThin?.08:.36;
+
+            f=strength
+              *Math.min(1,step/span)
+              *Math.min(1,(span-20)/42);
+          }else{
+            f=(thin?.11:.29)
+              *Math.min(1,step/span)
+              *Math.min(1,(span-10)/36);
+          }
 
           const offset=k*4;
           const base=i*4;
@@ -5201,8 +5286,9 @@ body.ctrl-hidden{cursor:none}
 
       const t=globalTime(),who=ctx.state.speaker;
       const speaker=who?Object.keys(VIDEO.cast||{}).indexOf(who)+1:0;
-      // 再生・停止・録画のすべてで高品質描画を要求する。
-      const quality=2;
+      // 通常再生では従来のquality(1)へ戻す。
+      // 100%固定・停止・録画のみquality(2)を要求する。
+      const quality=player.playing&&!recording&&cpuScaleChoice!==1?1:2;
 
       if(
         previous===s&&
@@ -5237,25 +5323,18 @@ body.ctrl-hidden{cursor:none}
         managed,sourceAA,recording
       );
 
-      if(player.playing&&!recording){
+      if(player.playing&&!recording&&cpuScaleChoice===0){
         if(managed){
-          // 本体管理作品。次のフレームから倍率を変更する。
+          // 自動設定時のみ本体管理の倍率を変更する。
           adaptCpuResolution(cost);
         }else{
-          // 従来作品にも画質優先の倍率調整を適用する。
-          // 一時的な負荷上昇では解像度を下げない。
-          slow=cost>cpuQualityConfig.downMs
-            ?slow+1:Math.max(0,slow-2);
-          fast=cost<cpuQualityConfig.upMs?fast+1:0;
-
-          if(
-            slow>=cpuQualityConfig.downFrames||
-            fast>=cpuQualityConfig.upFrames
-          ){
+          // 従来作品の元の倍率制御。
+          slow=cost>42?slow+1:Math.max(0,slow-1);
+          fast=cost<24?fast+1:0;
+          if(slow>=12||fast>=45){
             renderScale=clamp(
-              renderScale+
-                (slow>=cpuQualityConfig.downFrames?-.0625:.0625)*ceiling,
-              .875*ceiling,ceiling
+              renderScale+(slow>=12?-.1:.1)*ceiling,
+              .8*ceiling,ceiling
             );
             slow=fast=0;
           }
@@ -6260,7 +6339,7 @@ function nativeFilm(code){
 }
 const NATIVE_SPEC=[
     '【全編C++専用仕様・CPU画質基準V3。画質優先。描画に関する旧仕様より優先】',
-    '最重要方針。フレームレート確保のために輪郭、細線、陰影、質感、実描画解像度を過度に犠牲にしない。多少の処理落ちを許容し、静止画として拡大しても自然な高精細映像を目指す。',
+    '最重要方針。アプリ内で再生解像度を選択できる。通常再生のquality(1)ではスマートフォンでの再生速度と輪郭品質を両立し、quality(2)では高精細な輪郭、細線、陰影、質感を優先する。作品内部で独自に解像度を縮小しない。',
     '画面全体のランダムな粒状感、砂状のディザ、時間ごとに変化する画素ノイズを原則使用しない。フィルム粒子は明示的な演出指示がある場合を除きgrade.grainを0とする。素材の質感は物体座標に固定した連続ノイズや法線、粗さの変化で表現する。',
     '新規作成・全文再作成では先頭2行は順番に // OMNIMOTION_VIDEO_V1 と '+NATIVE_LINE+' 。その後defineVideoを1回呼ぶ。動画は単一のJSテキストファイルで納品。',
     '既存作品の修正では先頭2行と既存の全編C++方式を維持し、指定された修正パッチ形式を優先する。続編では既存の長編仕様に従い、extendVideoによる追加パートだけを出力する。先頭2行やdefineVideoを重ねて出力しない。',
@@ -6282,9 +6361,9 @@ const NATIVE_SPEC=[
     '【画質基準V3・解像度の管理】',
     '新規の全編C++作品と全面再作成作品では、原則としてdefineVideo直下に nativeScale:"host" を明示する。必要なら各scene直下にも同じ指定が可能。既存作品で指定がない場合は従来互換となる。',
     'nativeScale:"host" は本体が実描画解像度を管理する契約である。frameに渡されたw,hを、そのまま3D投影、ラスタライズ、色バッファ、深度バッファの実描画寸法にする。',
-    '本体は9:16の場合、通常再生を720×1280から開始する。16:9では1280×720から開始する。持続的な高負荷時だけ93.75%、87.5%へ段階的に調整する。停止および録画は100%。通常再生、停止、録画のすべてでquality(2)を要求する。',
+    '本体の初期設定は従来の自動調整。本体管理作品では通常再生を50%から開始し25〜100%の範囲で負荷に応じて変更する。ユーザーは25%、37.5%、50%、75%、100%の固定倍率も選択可能。停止・録画時は100%。すべての倍率でframeに渡された寸法を尊重する。',
     '本体管理作品では、C++内部でw,hをさらに1/2、1/3、1/4などへ縮小してから拡大する処理を禁止する。画素数の閾値で縮小率を切り替える実装、固定低解像度の内部画面、負荷制御が逆転する実装も禁止する。',
-    'extern "C" void quality(float q) をexportすることを推奨する。q=2を通常再生、停止、録画共通の高画質設定とする。q=1は旧ランタイムとの互換用に維持する。どちらも渡されたw×hで描く。q=2では輪郭、影、反射、曲面、細線の品質を優先する。qualityは毎フレーム呼ばれるため、同じ値で大規模な再初期化を行わない。',
+    'extern "C" void quality(float q) をexportすることを推奨する。q=1は通常再生の標準品質、q=2は100%固定再生・停止・録画の高品質。どちらも渡されたw×hで描く。q=1では軽量な解析的coverageや輪郭限定AAを使い、q=2では高品質な多重サンプリングや影、反射を使用できる。qualityは毎フレーム呼ばれるため、同じ値で大規模な再初期化を行わない。',
     '最大1280×1280の各辺制約と最大921600画素の範囲で、任意の正のw,hに対応する。奇数寸法や倍率変更にも対応し、固定幅や特定の縦横比を前提とした配列アクセスを避ける。',
     '色・深度・作業バッファは固定上限または必要容量で再利用し、毎フレームの大規模な確保・解放を避ける。解像度変更時は行幅、投影、深度、クリッピング範囲をすべて更新する。',
     '【サブピクセル精度とアンチエイリアス】',
@@ -6299,7 +6378,7 @@ const NATIVE_SPEC=[
     'depthMapは引き続きframeに対応するw×hの深度情報を返す。輪郭の多重サンプル処理後も被写界深度に適切な代表深度を維持し、背景の誤混入を抑える。',
     '電線、架線、手すり、レール、枕木、細い棒、アンテナ、毛髪、衣服の縫い目は線分からの距離や投影幅に基づく解析的なcoverageを用いる。1画素未満の幅も被覆率として表現し、整数座標の点列のみに依存しない。',
     '全面に均一なぼかしをかけない。人物の目、瞳、眉、口元、髪の生え際、衣服の境界、車体の反射線を保護する。輪郭改善と局所コントラストを両立する。',
-    '本体は既定で方向適応型AA V3と低コントラスト領域の微細ノイズ低減を適用し、その後に被写界深度を処理する。字幕、タイトル、操作UIは対象外。作品側でも投影段階のサブピクセル精度と輪郭被覆率を確保する。本体の後処理だけに依存しない。',
+    '本体は通常再生で軽量な方向適応型AA V2を使用し、100%固定再生・停止・録画では高品質な方向適応型AA V3と微細ノイズ低減を使用する。その後に被写界深度を処理する。字幕、タイトル、操作UIは対象外。作品側でもサブピクセル精度と輪郭被覆率を確保する。',
     '作品側ですでに十分な輪郭AAを実装し、通常再生と停止・録画の両方で品質を確認した場合のみ、defineVideoまたはscene直下に nativeAA:"source" を明示して本体のAAを省略できる。未実装の場合や部分的なAAだけの場合はこの指定を付けない。',
     '【曲面、人物、時間方向の安定性】',
     '球体、顔、頭部、人体、肩、手指、樹木、車輪、車体、屋根、橋梁等は画面上の投影サイズに応じて曲面分割数を調整する。近景のシルエットの角張りを防ぎ、滑らかな曲面は頂点法線の補間と正規化を行う。',
@@ -6307,7 +6386,7 @@ const NATIVE_SPEC=[
     '乱数は固定シードと物体固有の識別子に基づいて再現可能にする。毎フレーム変化する輪郭ノイズ、画素単位のちらつき、サブピクセルの移動に伴う細線の消失を抑える。時間依存の揺らぎは連続関数で表現する。',
     'テクスチャや細かな繰り返し模様は遠景で周波数を落とし、必要に応じて事前フィルタや簡易Mip相当の平均化を行う。道路、線路、窓、柵、葉のモアレを軽減する。',
     '【性能予算】',
-    'スマートフォンで動作する範囲で画質を最優先する。多少のフレームレート低下を許容する。視錐台カリング、裏面除去、隠面除去、画面外の走査範囲除外、早期深度判定、変換済み頂点の共有、静的な計算結果の再利用を先に行う。',
+    '通常再生ではスマートフォンでの滑らかな動作を重視し、最高画質設定では画質を優先する。視錐台カリング、裏面除去、隠面除去、画面外の走査範囲除外、早期深度判定、変換済み頂点の共有、静的な計算結果の再利用を先に行う。',
     '主役の輪郭、曲面、反射、影、細線の品質を維持する。高負荷な場合は不可視部分の計算削減、遠景の事前フィルタ、タイル処理、輪郭限定の多重サンプリングを優先する。負荷削減のために本体管理下の実描画寸法を変更しない。メモリ不足や長時間の操作不能を避ける。',
     '【実測診断API・任意】',
     '作品内部の実際のラスタライズ寸法を診断表示する場合は、extern "C" int omniRasterSize() をexportし、直近の実描画幅を上位16bit、実描画高さを下位16bitに格納して返す。例として、実描画変数がW,Hなら return (W<<16)|(H&65535); とする。取得できない場合は0を返す。推定値を報告しない。',
@@ -7008,8 +7087,11 @@ function buildRuntimeDocument(code, opts = {}) {
     const modelLines = safeCode.split('\n').length;
     const cppFrameFlag=usesCppFrame(code)?'true':'false';
     const native=nativeFilm(code);
+    // アプリ内の再生だけ端末の選択倍率を使用する。
+    // 書き出しHTMLは再生端末に応じた従来の自動設定。
+    const nativeScaleSetting=native&&opts.token?cpuResolutionSetting:0;
     let prefix = head + boot
-        + (native?'<script>window.__OMNI_NATIVE__=true;<\/script>\n':'<script src="' + THREE_URL + '"><\/script>\n')
+        + (native?'<script>window.__OMNI_NATIVE__=true;window.__OMNI_CPU_SCALE__='+JSON.stringify(nativeScaleSetting)+';<\/script>\n':'<script src="' + THREE_URL + '"><\/script>\n')
         + (/\bbgm\s*:/.test(safeCode) ? '<script src="' + ABCJS_URL + '" data-optional="bgm"><\/script>\n' : '')
         + '<script>window.__OMNI_CPP_FRAME__='+cppFrameFlag+';window.__SIM_MODEL_LINE_OFFSET__=__OFFSET__;window.__SIM_MODEL_LINES__=' + modelLines + ';<\/script>\n'
         + '<script>\n';
@@ -9648,8 +9730,97 @@ document.querySelectorAll('.modal-overlay').forEach(overlay => {
     });
 });
 
+// 全編C++の再生解像度。作品データから独立した端末設定。
+const CPU_RESOLUTION_KEY='omnimotion_cpu_resolution_v1';
+const CPU_RESOLUTION_VALUES=Object.freeze([0,.25,.375,.5,.75,1]);
+
+function normalizeCpuResolution(value){
+    const n=Number(value);
+    return CPU_RESOLUTION_VALUES.includes(n)?n:0;
+}
+
+function loadCpuResolution(){
+    try{
+        return normalizeCpuResolution(
+            localStorage.getItem(CPU_RESOLUTION_KEY)
+        );
+    }catch(error){
+        return 0;
+    }
+}
+
+let cpuResolutionSetting=loadCpuResolution();
+
+function renderCpuResolution(){
+    const box=$('cpu-resolution-box');
+    const select=$('cpu-resolution-select');
+    const note=$('cpu-resolution-note');
+
+    if(!box||!select||!note)return;
+
+    const native=nativeFilm(getCode());
+    box.hidden=!native;
+    if(!native)return;
+
+    select.value=String(cpuResolutionSetting);
+    select.disabled=appState.recording;
+
+    const descriptions={
+        '0':'従来の自動調整。端末の処理負荷に合わせて解像度を変更します。',
+        '0.25':'最も軽い設定。複雑な風景や重い作品の動作確認向け。',
+        '0.375':'軽量設定。画質より再生速度を優先します。',
+        '0.5':'標準設定。画素数は100%設定の約1/4です。',
+        '0.75':'高精細設定。画質と再生速度の両立を狙います。',
+        '1':'最高画質。高品質な輪郭補正と微細ノイズ低減を使用します。処理落ちが発生する場合があります。'
+    };
+
+    note.textContent=appState.recording
+        ?'録画中は100%の解像度を使用します。'
+        :descriptions[String(cpuResolutionSetting)];
+}
+
+function setCpuResolution(value){
+    if(appState.recording){
+        renderCpuResolution();
+        return;
+    }
+
+    cpuResolutionSetting=normalizeCpuResolution(value);
+
+    try{
+        localStorage.setItem(
+            CPU_RESOLUTION_KEY,
+            String(cpuResolutionSetting)
+        );
+    }catch(error){
+        console.warn('再生解像度の端末保存ができませんでした');
+    }
+
+    renderCpuResolution();
+
+    if(nativeFilm(getCode())&&frame.contentWindow&&
+       appState.runtimeToken&&!appState.frameDirty){
+        try{
+            frame.contentWindow.postMessage({
+                type:'cpu_resolution',
+                runtimeToken:appState.runtimeToken,
+                value:cpuResolutionSetting
+            },'*');
+        }catch(error){
+            appState.frameDirty=true;
+        }
+    }
+
+    const label=cpuResolutionSetting>0
+        ?(cpuResolutionSetting*100)+'%'
+        :'自動';
+
+    showToast('🧮 再生解像度を'+label+'に設定しました');
+}
+
 function toggleRunMenu(event) {
     event.stopPropagation();
+    renderCpuResolution();
     $('run-menu').classList.toggle('open');
 }
 
