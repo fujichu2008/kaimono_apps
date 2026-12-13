@@ -1,4 +1,4 @@
-const CACHE_NAME = "appstudio-pwa-omnimotion-7901d2a7b350ce1b9f74";
+const CACHE_NAME = "appstudio-pwa-omnimotion-1d9fc081cf7c70b7eb45";
 const CACHE_PREFIX = "appstudio-pwa-omnimotion-";
 const PRECACHE_URLS = [
     "./",

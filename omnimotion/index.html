@@ -625,6 +625,13 @@
     <div class="modal">
         <h2 id="errorlog-title">🐞 エラーログ</h2>
         <p class="section-desc">動画の再生中に発生したエラーを、この再生中だけ記録します。再読み込みで消えます。</p>
+        <details id="native-quality-panel" class="fix-details" hidden>
+            <summary>🧮 全編C++・画質診断</summary>
+            <div class="fix-details-body">
+                <div id="native-quality-content" class="quality-note" style="white-space:pre-line;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;"></div>
+                <p class="section-desc" style="margin-top:8px;">再生時の直近の計測結果と、停止・録画時の描画状態を表示します。作品内部の解像度は、作品から取得できる場合だけ表示します。</p>
+            </div>
+        </details>
         <div id="error-log-content" class="log-box">まだエラーはありません。</div>
         <div class="modal-buttons"><button type="button" class="btn-confirm" onclick="copyErrorFixPrompt()">🛠 このエラーを直す指示をコピー</button></div>
         <div class="modal-buttons">
@@ -4721,6 +4728,220 @@ body.ctrl-hidden{cursor:none}
     const ceiling=renderScale;
     let slow=0,fast=0,filtered=null,luma=null;
     let atlasKey=null,atlasScene=null,blurRow=null;
+
+    // Native CPU Quality V2
+    // 従来作品は既存の倍率制御を維持。
+    // nativeScale:"host" の作品だけ本体管理へ移行する。
+    const cpuQualityConfig=Object.freeze({
+      levels:Object.freeze([
+        .25,.3125,.375,.4375,.5,
+        .5625,.625,.75,.875,1
+      ]),
+      initialLevel:4,
+      emaWeight:.12,
+      maxSampleMs:150,
+      downMs:37,
+      upMs:19,
+      downFrames:6,
+      upFrames:48,
+      warmupFrames:5,
+      reportInterval:1000
+    });
+
+    const cpuQualityState={
+      level:cpuQualityConfig.initialLevel,
+      average:0,
+      samples:0,
+      slowFrames:0,
+      fastFrames:0,
+      lastMode:'',
+      lastManaged:null,
+      fpsStart:0,
+      fpsFrames:0,
+      fps:0,
+      reportAt:0,
+      drawAverage:0,
+      drawSamples:0,
+      lastPlayback:'',
+      lastReport:'',
+      lastAA:null
+    };
+
+    function resetCpuLoad(){
+      const q=cpuQualityState;
+      q.average=0;
+      q.samples=0;
+      q.slowFrames=0;
+      q.fastFrames=0;
+    }
+
+    function resetCpuMeasurement(now){
+      const q=cpuQualityState;
+      q.fpsStart=now;
+      q.fpsFrames=0;
+      q.fps=0;
+      q.drawAverage=0;
+      q.drawSamples=0;
+      q.reportAt=0;
+    }
+
+    function adaptCpuResolution(cost){
+      const q=cpuQualityState;
+      const cfg=cpuQualityConfig;
+      if(!Number.isFinite(cost)||cost<0)return;
+
+      const sample=Math.min(cost,cfg.maxSampleMs);
+      q.average=q.samples
+        ?q.average+cfg.emaWeight*(sample-q.average)
+        :sample;
+
+      if(++q.samples<cfg.warmupFrames)return;
+
+      q.slowFrames=q.average>cfg.downMs&&cost>30
+        ?q.slowFrames+1:0;
+      q.fastFrames=q.average<cfg.upMs&&cost<27
+        ?q.fastFrames+1:0;
+
+      if(q.slowFrames>=cfg.downFrames&&q.level>0){
+        q.level--;
+      }else if(
+        q.fastFrames>=cfg.upFrames&&
+        q.level<cfg.levels.length-1
+      ){
+        q.level++;
+      }else{
+        return;
+      }
+
+      resetCpuLoad();
+    }
+
+    function prepareCpuScale(s,managed,recording,now){
+      const q=cpuQualityState;
+      const mode=recording?'record':
+        player.playing?'play':'still';
+
+      if(q.lastManaged!==managed||q.lastMode!==mode){
+        resetCpuLoad();
+        resetCpuMeasurement(now);
+        slow=fast=0;
+
+        if(q.lastManaged!==managed){
+          q.level=cpuQualityConfig.initialLevel;
+        }
+
+        q.lastManaged=managed;
+        q.lastMode=mode;
+      }
+
+      if(mode!=='play'){
+        renderScale=ceiling;
+        slow=fast=0;
+        return;
+      }
+
+      if(managed){
+        renderScale=ceiling*
+          cpuQualityConfig.levels[q.level];
+        return;
+      }
+
+      if(previous!==s||lastQuality!==1){
+        renderScale=ceiling;
+        slow=fast=0;
+      }
+    }
+
+    // 任意の作品側診断API。
+    // 上位16bitが幅、下位16bitが高さ。
+    // 無指定時にframeの寸法から内部解像度を推測しない。
+    function readCpuRasterSize(e){
+      if(typeof e.omniRasterSize!=='function')
+        return '取得不可';
+
+      try{
+        const raw=e.omniRasterSize();
+        if(!Number.isInteger(raw))return '取得不可';
+        const value=raw>>>0;
+        const rw=value>>>16;
+        const rh=value&65535;
+        if(rw<1||rh<1||rw>16384||rh>16384)
+          return '取得不可';
+        return rw+' × '+rh;
+      }catch(error){
+        return '取得不可';
+      }
+    }
+
+    function measureCpuFrame(e,w,h,cost,quality,managed,sourceAA,recording){
+      const q=cpuQualityState;
+      const now=performance.now();
+      const active=player.playing&&!recording;
+
+      q.drawAverage=q.drawSamples
+        ?q.drawAverage+.12*(cost-q.drawAverage)
+        :cost;
+      q.drawSamples++;
+
+      if(player.playing){
+        if(q.fpsFrames===0)q.fpsStart=now;
+        q.fpsFrames++;
+        const elapsed=now-q.fpsStart;
+
+        if(elapsed>=750&&q.fpsFrames>1){
+          q.fps=(q.fpsFrames-1)*1000/elapsed;
+          q.fpsFrames=1;
+          q.fpsStart=now;
+        }
+      }
+
+      if(!TOKEN||window.parent===window)return;
+
+      const signature=[
+        q.lastMode,w,h,quality,managed,sourceAA
+      ].join('/');
+
+      if(
+        signature===q.lastReport&&
+        now-q.reportAt<cpuQualityConfig.reportInterval
+      )return;
+
+      q.reportAt=now;
+      q.lastReport=signature;
+
+      const text=[
+        recording?'【録画中】':
+          active?'【通常再生】':'【停止・プレビュー】',
+        '出力解像度　'+RES.w+' × '+RES.h,
+        'frame指定　'+w+' × '+h,
+        '作品内部　'+readCpuRasterSize(e),
+        '本体描画倍率　'+(100*w/RES.w).toFixed(1)+'%',
+        '平均描画時間　'+q.drawAverage.toFixed(1)+' ms',
+        '実測FPS　'+(
+          player.playing
+            ?q.fps>0?q.fps.toFixed(1):'計測中'
+            :'停止中'
+        ),
+        '解像度管理　'+(managed?'本体管理 V2':'従来互換'),
+        'AA　'+(
+          sourceAA?'作品側を優先':
+          w<3||h<3?'小画像のため省略':
+          '本体・方向適応型 V2'
+        ),
+        'quality　'+(
+          typeof e.quality==='function'
+            ?quality:'未実装（要求値 '+quality+'）'
+        )
+      ].join('\n');
+
+      if(active)q.lastPlayback=text;
+
+      post('native_quality_stats',{
+        text:!active&&q.lastPlayback
+          ?q.lastPlayback+'\n\n'+text
+          :text
+      });
+    }
     function surfaceAtlas(api,s){
       const signs=s.def.signs??VIDEO.signs;
       if(!Array.isArray(signs)||(api===atlasKey&&s===atlasScene))return;
@@ -4789,28 +5010,111 @@ body.ctrl-hidden{cursor:none}
       }
       return img;
     }
-    function antialias(src,w,h){
+    // Edge Adaptive AA V2
+    // 3×3輝度勾配で輪郭の向きを決定し、
+    // 接線方向の段差に応じて法線方向へ限定的に補間する。
+    // 元のWasm画素には書き込まない。
+    function antialias(src,w,h,sourceAA){
       if(!filtered||filtered.width!==w||filtered.height!==h){
         filtered=g.createImageData(w,h);
         luma=new Uint8Array(w*h);
       }
+
       const d=filtered.data,p=src.data;
+
+      // filmLensが後段で画素を書き換えるため、
+      // 作品側AAを優先する場合も独立した作業画像を使用する。
       d.set(p);
-      for(let i=0,j=0;i<luma.length;i++,j+=4)
-        luma[i]=(p[j]*3+p[j+1]*6+p[j+2])/10;
-      for(let y=1;y<h-1;y++)for(let i=y*w+1,e=i+w-2;i<e;i++){
-        const c=luma[i],l=luma[i-1]-c,r=luma[i+1]-c;
-        const a=Math.abs(l)>Math.abs(r)?-1:1;
-        const u=a===1?r:l;
-        if(Math.abs(u)<24||Math.min(Math.abs(l),Math.abs(r))>Math.abs(u)*.4)continue;
-        const t=luma[i-w]-c,b=luma[i+w]-c;
-        const z=Math.abs(t)>Math.abs(b)?-w:w,v=z===w?b:t;
-        if(u*v<=0||Math.abs(v)<24||Math.min(Math.abs(t),Math.abs(b))>Math.abs(v)*.4)continue;
-        if(Math.abs(luma[i+a+z]-c)<Math.min(Math.abs(u),Math.abs(v))*.55)continue;
-        const f=.16*Math.min(1,Math.min(Math.abs(u),Math.abs(v))/64);
-        for(let j=i*4;j<i*4+3;j++)
-          d[j]=p[j]+f*(p[j+a*4]+p[j+z*4]-2*p[j]);
+
+      if(sourceAA||w<3||h<3)return filtered;
+
+      const Y=luma,abs=Math.abs;
+
+      // 整数演算による輝度変換。
+      for(let i=0,j=0;i<w*h;i++,j+=4){
+        Y[i]=(77*p[j]+150*p[j+1]+29*p[j+2]+128)>>8;
       }
+
+      // 外周1画素はコピーした原画を維持する。
+      for(let y=1;y<h-1;y++){
+        for(let x=1,i=y*w+1;x<w-1;x++,i++){
+          const c=Y[i];
+          const l=Y[i-1],r=Y[i+1];
+          const u=Y[i-w],b=Y[i+w];
+
+          const hi=Math.max(c,l,r,u,b);
+          const span=hi-Math.min(c,l,r,u,b);
+
+          // 平坦領域と弱い質感は早期除外。
+          if(span<Math.max(12,hi*.09))continue;
+
+          const nw=Y[i-w-1],ne=Y[i-w+1];
+          const sw=Y[i+w-1],se=Y[i+w+1];
+
+          // 水平・垂直・対角を含むSobel型勾配。
+          const gx=abs(2*(r-l)+ne+se-nw-sw);
+          const gy=abs(2*(b-u)+sw+se-nw-ne);
+
+          // 孤立点や細かな模様の過剰な平滑化を抑える。
+          if(Math.max(gx,gy)<span*.6)continue;
+
+          const vertical=gx>gy;
+          const n=vertical?1:w;
+          const t=vertical?w:1;
+
+          // 輪郭を横切る側を選択する。
+          const a=Y[i-n]-c;
+          const z=Y[i+n]-c;
+          const k=abs(a)>abs(z)?-n:n;
+          const j=i+k;
+          const v=Y[j]-c;
+
+          if(abs(v)<span*.55)continue;
+
+          const sign=v>0?1:-1;
+
+          // 接線方向の両側で輪郭の段差を検出。
+          // 完全な水平線・垂直線には補間を加えない。
+          let step=Math.max(
+            0,
+            sign*(Y[i-t]-c),
+            sign*(Y[i+t]-c),
+            sign*(Y[j]-Y[j-t]),
+            sign*(Y[j]-Y[j+t])
+          );
+
+          const pos=vertical?y:x;
+          const size=vertical?h:w;
+
+          // 浅い傾きの線は2画素先まで限定探索。
+          if(!step&&pos>=2&&pos+2<size){
+            step=.45*Math.max(
+              0,
+              sign*(Y[i-2*t]-c),
+              sign*(Y[i+2*t]-c),
+              sign*(Y[j]-Y[j-2*t]),
+              sign*(Y[j]-Y[j+2*t])
+            );
+          }
+
+          if(!step)continue;
+
+          // 両側に強い輝度差がある細線は中心の濃度を保護する。
+          const thin=a*z>0&&Math.min(abs(a),abs(z))>span*.45;
+
+          const f=(thin?.11:.29)
+            *Math.min(1,step/span)
+            *Math.min(1,(span-10)/36);
+
+          const offset=k*4;
+          const base=i*4;
+
+          for(let m=base;m<base+3;m++){
+            d[m]=p[m]+f*(p[m+offset]-p[m]);
+          }
+        }
+      }
+
       return filtered;
     }
     function load(base64){
@@ -4832,16 +5136,39 @@ body.ctrl-hidden{cursor:none}
           throw Error('Wasmにmemoryまたはframeがありません');
         source=key;image=null;
       }
-      const recording=typeof rec!=="undefined"&&rec&&rec.recorder;
-      if(!player.playing||previous!==s||recording){
-        renderScale=ceiling;slow=fast=0;
+      const recording=!!(
+        typeof rec!=="undefined"&&rec&&rec.recorder
+      );
+
+      const managed=(s.def.nativeScale??VIDEO.nativeScale)==='host';
+      const sourceAA=(s.def.nativeAA??VIDEO.nativeAA)==='source';
+
+      const started=performance.now();
+
+      prepareCpuScale(s,managed,recording,started);
+
+      const w=Math.max(1,Math.floor(RES.w*renderScale));
+      const h=Math.max(1,Math.floor(RES.h*renderScale));
+
+      if(cv.width!==w||cv.height!==h){
+        cv.width=w;
+        cv.height=h;
       }
-      const w=Math.floor(RES.w*renderScale),h=Math.floor(RES.h*renderScale);
-      if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
-      const started=performance.now(),t=globalTime(),who=ctx.state.speaker;
+
+      const t=globalTime(),who=ctx.state.speaker;
       const speaker=who?Object.keys(VIDEO.cast||{}).indexOf(who)+1:0;
       const quality=player.playing&&!recording?1:2;
-      if(previous===s&&lastTime===t&&lastSpeaker===speaker&&lastQuality===quality&&image&&image.width===w&&image.height===h)return;
+
+      if(
+        previous===s&&
+        lastTime===t&&
+        lastSpeaker===speaker&&
+        lastQuality===quality&&
+        cpuQualityState.lastAA===sourceAA&&
+        image&&image.width===w&&image.height===h
+      )return;
+
+      cpuQualityState.lastAA=sourceAA;
       if(w>1280||h>1280||w*h>921600)throw Error('C++描画サイズ超過');
       surfaceAtlas(instance,s);
       if(typeof instance.quality==='function')instance.quality(quality);
@@ -4850,16 +5177,37 @@ body.ctrl-hidden{cursor:none}
       if(!Number.isInteger(ptr)||ptr<=0||ptr+len>mem.byteLength)throw Error('frameの画素領域が不正です');
       if(!image||image.data.buffer!==mem||image.data.byteOffset!==ptr||image.width!==w||image.height!==h)
         image=new ImageData(new Uint8ClampedArray(mem,ptr,len),w,h);
-      g.putImageData(filmLens(instance,s,antialias(image,w,h),w,h),0,0);
+      // Wasm原画 → 輪郭AA → 既存の被写界深度 → 映像Canvas。
+      // 字幕・タイトル・操作UIはこの処理の対象外。
+      const corrected=antialias(image,w,h,sourceAA);
+      const photograph=filmLens(instance,s,corrected,w,h);
+      g.putImageData(photograph,0,0);
+
       const cost=performance.now()-started;
+
+      measureCpuFrame(
+        instance,w,h,cost,quality,
+        managed,sourceAA,recording
+      );
+
       if(player.playing&&!recording){
-        slow=cost>42?slow+1:Math.max(0,slow-1);
-        fast=cost<24?fast+1:0;
-        if(slow>=12||fast>=45){
-          renderScale=clamp(renderScale+(slow>=12?-.1:.1)*ceiling,.8*ceiling,ceiling);
-          slow=fast=0;
+        if(managed){
+          // 本体管理作品。次のフレームから倍率を変更する。
+          adaptCpuResolution(cost);
+        }else{
+          // 既存作品の倍率制御と下限を維持する。
+          slow=cost>42?slow+1:Math.max(0,slow-1);
+          fast=cost<24?fast+1:0;
+          if(slow>=12||fast>=45){
+            renderScale=clamp(
+              renderScale+(slow>=12?-.1:.1)*ceiling,
+              .8*ceiling,ceiling
+            );
+            slow=fast=0;
+          }
         }
       }
+
       previous=s;lastTime=t;lastSpeaker=speaker;lastQuality=quality;
     };
     cppFrame=makeCppFrame();
@@ -5857,8 +6205,9 @@ function nativeFilm(code){
     return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_NATIVE_V1[ \t]*(?:\r?\n|$)/.test(code);
 }
 const NATIVE_SPEC=[
-    '【新作C++専用仕様・描画に関する旧仕様より優先】',
-    '先頭2行は順番に // OMNIMOTION_VIDEO_V1 と '+NATIVE_LINE+' 。その後defineVideoを1回呼ぶ。動画は単一のJSテキストファイルで納品。',
+    '【全編C++専用仕様・CPU画質基準V2。描画に関する旧仕様より優先】',
+    '新規作成・全文再作成では先頭2行は順番に // OMNIMOTION_VIDEO_V1 と '+NATIVE_LINE+' 。その後defineVideoを1回呼ぶ。動画は単一のJSテキストファイルで納品。',
+    '既存作品の修正では先頭2行と既存の全編C++方式を維持し、指定された修正パッチ形式を優先する。続編では既存の長編仕様に従い、extendVideoによる追加パートだけを出力する。先頭2行やdefineVideoを重ねて出力しない。',
     '立体造形、頂点生成、投影、隠面処理、材質、光、人物、動物、粒子、カメラを作品固有のC++で実装。Three.js、ctx.actor、ctx.mesh、DOM、外部読込は禁止。字幕・声・転換・音楽・再生はアプリが担当。',
     'defineVideoの最上位にcppSource（C++全文のJSON文字列）とcpp（コンパイル済みWasmの改行なしBase64文字列）を格納。各scene.cppで個別モジュールも指定可能。全シーンにcamera:{manual:true}を付ける。',
     'C++の入口は extern "C" unsigned* frame(int w,int h,float time,float local,int index,int speaker)。w,hは可変で各最大1280、積は最大921600。timeは全体秒、localはシーン秒、indexは0始まりの全体シーン番号、speakerはcast記載順の1始まり、無声0。左上から行順RGBA8、alpha255、毎回全画素を描画して非ゼロの先頭アドレスを返す。静的バッファ使用。時刻から直接再現できる描画にする。',
@@ -5874,7 +6223,41 @@ const NATIVE_SPEC=[
     '立体の品質要件。奥行きバッファを毎フレーム初期化し、近面クリッピングと透視補正を行う。曲面は頂点法線を補間。輪郭はエッジ付近で複数点の被覆率を評価。主光・環境光・反射光・接地影を分離し、粗さに応じた鏡面反射と面取りを施す。肌・布・金属の質感を区別する。線形空間で照明を計算し階調圧縮後にsRGB化。背景、中景、前景の視差を設計し、遠景は距離に応じてコントラストを下げる。負荷は画面外の除外と遠景の簡略化で抑える。',
     '長編は第2パート以降extendVideo形式を維持。新規シーンごとにcppとcppSourceを添えるか、同一パート内で共有する。既存シーンのモジュールは置き換えない。',
     'JS側で使えるのはctx.state、ctx.data、ctx.TAU、ctx.sound、ctx.drawText、ctx.curve、ctx.clamp/lerp/smooth/ease/range。3D描画は必ずC++内で完結させる。',
-    '任意で extern "C" void quality(float q) をexportすると、q=2（停止・録画）で高解像度、q=1（再生）で軽量に描き分けられる。内部で解像度を下げる場合も、q=2では渡されたw×hで描く。'
+    '【画質基準V2・解像度の管理】',
+    '新規の全編C++作品と全面再作成作品では、原則としてdefineVideo直下に nativeScale:"host" を明示する。必要なら各scene直下にも同じ指定が可能。既存作品で指定がない場合は従来互換となる。',
+    'nativeScale:"host" は本体が実描画解像度を管理する契約である。frameに渡されたw,hを、そのまま3D投影、ラスタライズ、色バッファ、深度バッファの実描画寸法にする。',
+    '本体は9:16の場合、通常再生を原則360×640付近から開始し、描画時間を実測して段階的に上下させる。停止時および録画時は従来の出力解像度とquality(2)を使用する。',
+    '本体管理作品では、C++内部でw,hをさらに1/2、1/3、1/4などへ縮小してから拡大する処理を禁止する。画素数の閾値で縮小率を切り替える実装、固定低解像度の内部画面、負荷制御が逆転する実装も禁止する。',
+    'extern "C" void quality(float q) をexportすることを推奨する。q=1は通常再生、q=2は一時停止・録画。どちらも渡されたw×hで描く。qは影、反射、遠景、曲面分割、輪郭サンプル数等の品質調整に使う。',
+    '最大1280×1280の各辺制約と最大921600画素の範囲で、任意の正のw,hに対応する。奇数寸法や倍率変更にも対応し、固定幅や特定の縦横比を前提とした配列アクセスを避ける。',
+    '色・深度・作業バッファは固定上限または必要容量で再利用し、毎フレームの大規模な確保・解放を避ける。解像度変更時は行幅、投影、深度、クリッピング範囲をすべて更新する。',
+    '【サブピクセル精度とアンチエイリアス】',
+    '投影後の頂点座標はfloat等で小数部を保持し、画素走査範囲の算出以外で早期に整数へ丸めない。画素中心は原則(x+0.5,y+0.5)とする。',
+    '三角形の辺関数と重心座標を用いて境界を判定する。共有辺の二重描画や隙間を防ぐため、一貫した辺の包含規則を使う。近クリップ面をまたぐ形状を適切にクリップする。',
+    '輪郭には計算量に応じてcoverage AA、輪郭限定の2〜4サンプルのマルチサンプリング、解析的な被覆率計算を選択する。三角形内部の完全被覆画素は通常の1サンプル描画を優先する。',
+    '深度差が大きな前景と背景の境界でも輪郭AAを行う。深度差が大きいことだけを理由に輪郭補正を無効化しない。',
+    '不透明物体の前後関係を維持する。境界の複数サンプルごとに深度を比較して解決する方式、または同等の可視性を保証する方式を使用する。部分被覆色を混ぜた直後に画素全体を前景深度で塞ぐ実装による黒縁、背景の欠損、描画順依存を避ける。',
+    'depthMapは引き続きframeに対応するw×hの深度情報を返す。輪郭の多重サンプル処理後も被写界深度に適切な代表深度を維持し、背景の誤混入を抑える。',
+    '電線、架線、手すり、レール、枕木、細い棒、アンテナ、毛髪、衣服の縫い目は線分からの距離や投影幅に基づく解析的なcoverageを用いる。1画素未満の幅も被覆率として表現し、整数座標の点列のみに依存しない。',
+    '全面に均一なぼかしをかけない。人物の目、瞳、眉、口元、髪の生え際、衣服の境界、車体の反射線を保護する。輪郭改善と局所コントラストを両立する。',
+    '本体は既定で方向適応型の軽量AAを適用し、その後に被写界深度を処理する。字幕、タイトル、操作UIは対象外。',
+    '作品側ですでに十分な輪郭AAを実装し、通常再生と停止・録画の両方で品質を確認した場合のみ、defineVideoまたはscene直下に nativeAA:"source" を明示して本体のAAを省略できる。未実装の場合や部分的なAAだけの場合はこの指定を付けない。',
+    '【曲面、人物、時間方向の安定性】',
+    '球体、顔、頭部、人体、肩、手指、樹木、車輪、車体、屋根、橋梁等は画面上の投影サイズに応じて曲面分割数を調整する。近景のシルエットの角張りを防ぎ、滑らかな曲面は頂点法線の補間と正規化を行う。',
+    '曲面の分割数は投影サイズのわずかな変化で毎フレーム切り替えない。必要な場合は複数段階のLODとヒステリシスを用いる。陰影だけが滑らかで輪郭が多角形に残る状態を避ける。',
+    '乱数は固定シードと物体固有の識別子に基づいて再現可能にする。毎フレーム変化する輪郭ノイズ、画素単位のちらつき、サブピクセルの移動に伴う細線の消失を抑える。時間依存の揺らぎは連続関数で表現する。',
+    'テクスチャや細かな繰り返し模様は遠景で周波数を落とし、必要に応じて事前フィルタや簡易Mip相当の平均化を行う。道路、線路、窓、柵、葉のモアレを軽減する。',
+    '【性能予算】',
+    'スマートフォンでの再生を優先する。遠景LOD、視錐台カリング、裏面除去、隠面除去、画面外の走査範囲除外、早期深度判定、変換済み頂点の共有、静的な計算結果の再利用を先に行う。',
+    '重い照明計算、反射、影、樹木の葉、群衆、遠景の構造物は投影サイズと可視性に応じて軽量化する。全面の重いスーパーサンプリングを標準にしない。負荷削減のために本体管理下の実描画寸法を変更しない。',
+    '【実測診断API・任意】',
+    '作品内部の実際のラスタライズ寸法を診断表示する場合は、extern "C" int omniRasterSize() をexportし、直近の実描画幅を上位16bit、実描画高さを下位16bitに格納して返す。例として、実描画変数がW,Hなら return (W<<16)|(H&65535); とする。取得できない場合は0を返す。推定値を報告しない。',
+    '【既存作品の修正・続編・再作成】',
+    '既存作品ではnativeScaleとnativeAAの指定および作品固有のC++描画構造を調査する。内部縮小が残る既存WasmにnativeScale:"host"だけを追加してはならない。移行する場合は内部縮小処理も修正し、同時に実コンパイルしたWasmへ更新する。',
+    '通常の局所修正では、依頼と無関係な既存作品の解像度方式を変更しない。続編では既存作品の方式、人物、画材、色調、座標系、カメラおよび描画契約を引き継ぐ。異なる方式のシーンを追加する場合はsceneごとに明示する。',
+    '【実コンパイルと整合性・必須】',
+    'C++ソースを新規作成または変更した場合は必ず実際にWebAssemblyへコンパイルする。cppSourceの内容と埋め込んだcppのWebAssemblyを一致させる。旧バイナリの流用、ソースのみの変更、架空のBase64、未コンパイルの代替コードは禁止する。',
+    'コンパイル後はWebAssembly.ModuleとWebAssembly.Instanceによる読み込み、memoryとframeのexport、quality(1)とquality(2)、複数解像度、画素領域、depthMapとatlasの既存契約、必要に応じてomniRasterSizeを確認する。実行できなかった検証を実施済みと記載しない。'
 ].join('\n');
 // 新作の描画方式（GPU描画＋C++演出）で付ける指示
 const HYBRID_CREATE_TEXT=[
@@ -6328,7 +6711,12 @@ function buildPartOutputText(n) {
 function getAudienceTexts(code) {
     const source = String(code || '');
     const texts = [];
-    if(nativeFilm(source))texts.push(NATIVE_SPEC);
+    if(nativeFilm(source)){
+        texts.push(NATIVE_SPEC);
+        if(!texts.includes(NATIVE_PERSON_TEXT)){
+            texts.push(NATIVE_PERSON_TEXT);
+        }
+    }
     if(usesCppFrame(source))texts.push('GPU描画＋C++演出の作品。Three.js r128とLandscape V1を使用可能。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
     if (/\bcast\s*:/.test(source)) texts.push(PRESERVE_TEXT);
     if (/\bextendVideo\s*\(/.test(source)) texts.push(PART_SPEC_TEXT);
@@ -6837,6 +7225,16 @@ window.addEventListener('message', event => {
     const data = event.data;
     if (!data || data.runtimeToken !== appState.runtimeToken) return;
     switch (data.type) {
+        case 'native_quality_stats': {
+            const panel = $('native-quality-panel');
+            const content = $('native-quality-content');
+            if (panel && content && typeof data.text === 'string') {
+                content.textContent = data.text.slice(0, 1800);
+                panel.dataset.runtimeToken = String(data.runtimeToken || '');
+                panel.hidden = false;
+            }
+            break;
+        }
         case 'runtime_ready':
             appState.modelInfo = data.landing ? null : {
                 title: String(data.title || ''),
@@ -6964,6 +7362,19 @@ function renderErrorLog() {
 }
 
 function openErrorLogModal() {
+    const panel = $('native-quality-panel');
+    const content = $('native-quality-content');
+
+    if (panel && content && (
+        panel.dataset.runtimeToken !== String(appState.runtimeToken || '') ||
+        !nativeFilm(getCode()) ||
+        appState.frameDirty
+    )) {
+        panel.hidden = true;
+        panel.open = false;
+        content.textContent = '';
+    }
+
     renderErrorLog();
     openModal('error-log-modal');
 }
@@ -7013,6 +7424,25 @@ function findCreateChoice(group, value) {
     return CREATE_MODES[group].find(item => item.value === value) || CREATE_MODES[group][0];
 }
 
+// 全編C++作品の共通品質指示。
+// 既存の除外規則を新規・修正・続編・再作成で共有する。
+// ユーザーの指示、作品コード、出力形式は加工しない。
+function nativeQualityPromptText(text, native) {
+    if (!native || typeof text !== 'string') return text;
+    return text.split('\n').filter(line => {
+        NATIVE_STRIP_RE.lastIndex = 0;
+        return !NATIVE_STRIP_RE.test(line);
+    }).join('\n');
+}
+
+function nativeFilmQualityTexts(code) {
+    const native = nativeFilm(code);
+    return {
+        quality: nativeQualityPromptText(QUALITY_TEXT, native),
+        runtime: nativeQualityPromptText(RUNTIME_SPEC_TEXT, native)
+    };
+}
+
 function buildCreatePrompt(instruction, options = appState.createOptions) {
     const mode = findCreateChoice('mode', options.mode).value;
     const aspect = findCreateChoice('aspect', options.aspect);
@@ -7038,7 +7468,7 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
         FILE_OUTPUT_TEXT
     ].filter(Boolean).map(item=>{
         if(!native||![MODE_TEXTS[mode],QUALITY_TEXT,RUNTIME_SPEC_TEXT].includes(item))return item;
-        return item.split('\n').filter(line=>!NATIVE_STRIP_RE.test(line)).join('\n');
+        return nativeQualityPromptText(item,true);
     }).join('\n\n');
 }
 
@@ -7053,6 +7483,7 @@ function buildNextPartPrompt(instruction, code, mode) {
     const n = nextPartNumber(code);
     const ids = listSceneIds(code);
     const info = appState.modelInfo;
+    const filmQuality = nativeFilmQualityTexts(code);
     return [
         'あなたは映画監督・脚本家・撮影監督を兼ねるエンジニアです。OMNIMOTION で分割して作っている長編動画の続き「第' + n + 'パート」だけを出力してください。',
         '[このパートへの指示]\n' + (instruction.trim() || 'これまでのパートと構成表に沿って、物語の続きを作ってください。'),
@@ -7063,10 +7494,13 @@ function buildNextPartPrompt(instruction, code, mode) {
             '・最後のシーンの続きから始める。'
         ].filter(Boolean).join('\n'),
         PART_SPEC_TEXT,
-        QUALITY_TEXT,
+        filmQuality.quality,
         ...getAudienceTexts(code).filter(text => text !== PART_SPEC_TEXT),
         ...(wantsBgmText(instruction, code) ? [BGM_TEXT] : []),
-        RUNTIME_SPEC_TEXT,
+        filmQuality.runtime,
+        ...(nativeFilm(code) ? [
+            '【全編C++の続編】既存の解像度管理とAA方式を調べ、継承する。続編で新しいC++描画モジュールを使用する場合も、CPU画質基準V2、サブピクセル描画、深度処理、実コンパイルの要件を満たす。既存の先頭行やdefineVideoを再出力せず、今回の追加パートだけを出力する。'
+        ] : []),
         buildPartOutputText(n),
         FILE_OUTPUT_TEXT,
         buildCodeSection(code, mode)
@@ -7074,6 +7508,7 @@ function buildNextPartPrompt(instruction, code, mode) {
 }
 
 function buildModifyPrompt(instruction, code, mode) {
+    const filmQuality = nativeFilmQualityTexts(code);
     return [
         'あなたは映画監督・撮影監督を兼ねるエンジニアです。OMNIMOTION の動画コードを修正し、修正パッチを出力してください。',
         '[修正内容]\n' + (instruction.trim() || '全体の映像品質を一段階引き上げてください。'),
@@ -7083,10 +7518,13 @@ function buildModifyPrompt(instruction, code, mode) {
             '・品質向上の指示では、下記の品質要件を満たすよう必要な箇所を思い切って作り込んでよい（その場合もパッチで出力する）。',
             '・依頼されていないシーンやセリフの削除、仕様変更をしない。'
         ].join('\n'),
-        QUALITY_TEXT,
+        filmQuality.quality,
         ...getAudienceTexts(code),
         ...(wantsBgmText(instruction, code) ? [BGM_TEXT] : []),
-        RUNTIME_SPEC_TEXT,
+        filmQuality.runtime,
+        ...(nativeFilm(code) ? [
+            '【全編C++作品の修正】修正前にframe内部の実描画寸法、quality分岐、内部縮小、既存AA、色バッファと深度バッファの関係を調査する。画質改善を求められた場合は本体管理への移行可否を判断し、移行するときは作品側の再縮小処理を解消し、C++ソースと実コンパイル済みWasmを同じ修正で更新する。画質以外の修正では無関係な描画設定やバイナリを変更しない。'
+        ] : []),
         buildPatchOutputText(),
         FILE_OUTPUT_TEXT,
         buildCodeSection(code, mode)
@@ -7094,14 +7532,18 @@ function buildModifyPrompt(instruction, code, mode) {
 }
 
 function buildRebuildPrompt(instruction, code, mode) {
+    const filmQuality = nativeFilmQualityTexts(code);
     return [
         'あなたは映画監督・脚本家・撮影監督を兼ねるエンジニアです。現在の OMNIMOTION の動画を土台に、動画コード全体を作り直してください。',
         '[作り直しの方針]\n' + (instruction.trim() || '同じ題材を、品質要件を満たす最高レベルの完成度で作り直してください。'),
         '・既存の良い部分（話者と声の配役・シーンの流れ・印象的なショット）は可能な範囲で引き継いでください。',
-        QUALITY_TEXT,
+        filmQuality.quality,
         ...getAudienceTexts(code),
         ...(wantsBgmText(instruction, code) ? [BGM_TEXT] : []),
-        RUNTIME_SPEC_TEXT,
+        filmQuality.runtime,
+        ...(nativeFilm(code) ? [
+            '【全編C++作品の全面再作成】全編C++方式を維持し、原則nativeScale:"host"による本体管理を採用する。旧作品の固定低解像度、二重縮小、画素数閾値による不連続な縮小を引き継がない。CPU画質基準V2に従ってサブピクセル精度の輪郭、細線、曲面、深度、時間方向の安定性を再設計し、C++を実際に再コンパイルして埋め込む。'
+        ] : []),
         CREATE_OUTPUT_TEXT,
         FILE_OUTPUT_TEXT,
         buildCodeSection(code, mode)
