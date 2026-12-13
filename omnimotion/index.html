@@ -1187,6 +1187,422 @@ body.ctrl-hidden{cursor:none}
     scene3.fog = color == null ? null : new T.Fog(new T.Color(color), Number(near) || 10, Number(far) || 80);
   }
   function setBackground(color) { renderer.setClearColor(new T.Color(color == null ? 0x000000 : color), 1); }
+
+  // ============================================================
+  // Landscape V1
+  // 任意指定の自然物・環境反射・撮影レンズ
+  // 既存作品には自動適用しない。
+  // ============================================================
+  let gardenEnv, optics, rockGrain;
+
+  // 空・森林・太陽を含む反射環境をGPU上で一度だけ生成する。
+  // 戻り値はctx.matの第2引数へ展開できる。
+  function outdoor(power=.65){
+    if(!gardenEnv){
+      const skyScene=new T.Scene();
+      const pm=new T.PMREMGenerator(renderer);
+      const dome=new T.Mesh(
+        new T.SphereGeometry(12,32,16),
+        new T.ShaderMaterial({
+          side:T.BackSide,
+          vertexShader:`
+            varying vec3 dir;
+            void main(){
+              dir=position;
+              gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);
+            }
+          `,
+          fragmentShader:`
+            varying vec3 dir;
+            void main(){
+              vec3 d=normalize(dir);
+              float a=atan(d.z,d.x);
+              float edge=.13+.07*sin(7.*a)
+                +.05*sin(17.*a)+.025*cos(49.*a);
+              vec3 trees=vec3(.075,.115,.055)
+                *(.8+.35*sin(33.*a));
+              vec3 sky=mix(
+                vec3(1.5,1.52,1.42),
+                vec3(.27,.56,1.),
+                max(d.y,0.)
+              );
+              float sun=max(0.,dot(d,normalize(vec3(.5,.9,.6))));
+              vec3 col=mix(
+                trees,sky,
+                smoothstep(edge-.012,edge+.012,d.y)
+              );
+              gl_FragColor=vec4(
+                col+vec3(1.,.86,.57)*
+                (3.*pow(sun,24.)+18.*pow(sun,550.)),1.
+              );
+              #include <encodings_fragment>
+            }
+          `
+        })
+      );
+      skyScene.add(dome);
+      try{
+        gardenEnv=pm.fromScene(skyScene,0,.1,30);
+      }finally{
+        pm.dispose();
+        dome.geometry.dispose();
+        dome.material.dispose();
+      }
+    }
+    return {
+      envMap:gardenEnv.texture,
+      envMapIntensity:clamp(+power||0,0,3)
+    };
+  }
+
+  // 自然物の生成。乱数は作品内の他の乱数から分離する。
+  function garden(kind,o={}){
+    let seed=(o.seed??17)>>>0;
+    const rand=()=>(
+      (seed=(Math.imul(seed,1664525)+1013904223)>>>0)
+      /4294967296
+    );
+    const n=clamp(o.count|0||180,1,1600);
+    const w=Math.max(.001,+o.width||2);
+    const d=Math.max(.001,+o.depth||2);
+
+    // 草葉。中央に折れ目を持つ曲面を1Meshへ統合。
+    if(kind==='grass'){
+      const p=[],rgb=[],ix=[];
+      const base=new T.Color(o.color??0x26370b);
+      const h=Math.max(.001,+o.height||.38);
+
+      for(let i=0;i<n;i++){
+        const x=w*(rand()-.5);
+        const z=d*(rand()-.5);
+        const a=TAU*rand();
+        const l=h*(.52+.65*rand());
+        const bend=l*(.13+.54*rand());
+        const b=l*(.011+.014*rand());
+        const co=Math.cos(a),si=Math.sin(a);
+        const tone=.53+.6*rand();
+        const start=p.length/3;
+
+        for(let j=0;j<=6;j++){
+          const t=j/6;
+          const r=b*(1-.995*t*t);
+          const off=bend*t*t;
+          for(let k=-1;k<=1;k++){
+            const q=off+(k?0:r*.45);
+            p.push(
+              x+co*q-si*r*k,
+              l*t*(1-.29*t*t),
+              z+si*q+co*r*k
+            );
+            const v=tone*(.17+.83*t)*(k?1:1.32);
+            rgb.push(
+              base.r*v*(.76+.44*t),
+              base.g*v,
+              base.b*v
+            );
+            const m=start+j*3+k+1;
+            if(j<6&&k<1){
+              ix.push(m,m+1,m+3,m+1,m+4,m+3);
+            }
+          }
+        }
+      }
+
+      const geo=new T.BufferGeometry();
+      geo.setIndex(ix);
+      geo.setAttribute('position',new T.Float32BufferAttribute(p,3));
+      geo.setAttribute('color',new T.Float32BufferAttribute(rgb,3));
+      geo.computeVertexNormals();
+
+      const obj=mesh(geo,mat('matte',{
+        color:0xffffff,
+        vertexColors:true,
+        roughness:.72
+      }),o);
+
+      const rest=geo.attributes.position.array.slice();
+      const wind=clamp(o.wind??.12,0,.5);
+
+      if(wind){
+        let last=-1;
+        geo.attributes.position.setUsage(T.DynamicDrawUsage);
+        geo.computeBoundingSphere();
+        geo.boundingSphere.radius+=wind*h;
+
+        effects.push({
+          _update(){
+            const t=globalTime();
+            if(last===t)return;
+            last=t;
+            const pos=geo.attributes.position;
+
+            for(let i=0;i<rest.length;i+=63){
+              const gust=wind*Math.sin(
+                2*t+rest[i]*3+rest[i+2]*2
+              );
+              for(let j=i;j<i+63;j+=3){
+                pos.array[j]=rest[j]+gust*rest[j+1]**2/h;
+              }
+            }
+            pos.needsUpdate=true;
+          }
+        });
+      }
+      return obj;
+    }
+
+    // 苔岩。低周波の輪郭変形と細かな表面凹凸を分離。
+    if(kind==='rock'){
+      const geo=new T.SphereGeometry(1,48,32);
+      const p=geo.attributes.position;
+      const phase=rand()*TAU;
+      const rgb=[];
+      const stone=new T.Color(o.color??0x615d54).convertSRGBToLinear();
+      const moss=new T.Color(o.mossColor??0x506520).convertSRGBToLinear();
+
+      for(let i=0;i<p.count;i++){
+        const x=p.getX(i),y=p.getY(i),z=p.getZ(i);
+        const noise=f=>
+          Math.sin(f*x+phase)*
+          Math.cos(f*z-2*y)*
+          Math.sin(f*y+3*z+phase);
+
+        const r=1+.16*noise(3)+.058*noise(8)+.019*noise(19);
+        p.setXYZ(
+          i,
+          x*r,
+          Math.sign(y)*Math.pow(Math.abs(y),.79)*r,
+          z*r
+        );
+
+        const k=smooth((
+          y+.33*noise(6)+.22*noise(16)
+          +1.6*clamp(o.moss??.55,0,1)-1.38
+        )*5);
+
+        const c=stone.clone().lerp(moss,k)
+          .multiplyScalar((.76+.24*y)*(1+.23*noise(26)));
+
+        rgb.push(c.r,c.g,c.b);
+      }
+
+      geo.setAttribute('color',new T.Float32BufferAttribute(rgb,3));
+      geo.computeVertexNormals();
+
+      if(!rockGrain){
+        let grainSeed=7439;
+        const grainRand=()=>(
+          (grainSeed=(Math.imul(grainSeed,1664525)+1013904223)>>>0)
+          /4294967296
+        );
+        const grainMap=canvasTexture(256,256,g=>{
+          const a=g.createImageData(256,256);
+          for(let i=0;i<a.data.length;i+=4){
+            const v=grainRand()*150+65;
+            a.data[i]=v;
+            a.data[i+1]=v;
+            a.data[i+2]=v;
+            a.data[i+3]=255;
+          }
+          g.putImageData(a,0,0);
+        });
+        grainMap.encoding=T.LinearEncoding;
+        grainMap.wrapS=grainMap.wrapT=T.RepeatWrapping;
+        grainMap.repeat.set(3,2);
+        rockGrain=grainMap;
+      }
+
+      return mesh(geo,mat('stone',{
+        ...outdoor(.17),
+        color:0xffffff,
+        vertexColors:true,
+        bumpMap:rockGrain,
+        bumpScale:.006,
+        roughness:o.wet?.28:.78
+      }),o);
+    }
+
+    // 水面。流れる波と着水点からの減衰波を重ねる。
+    if(kind!=='water'){
+      throw Error('garden: grass / rock / water を指定してください');
+    }
+
+    const geo=new T.PlaneGeometry(w,d,80,80).rotateX(-Math.PI/2);
+    const p=geo.attributes.position;
+    const amp=clamp(o.amplitude??.009,0,.12);
+
+    const obj=mesh(geo,mat('water',{
+      ...outdoor(.62),
+      color:o.color??0x030b08,
+      depthWrite:true,
+      opacity:o.opacity??.94,
+      roughness:.115,
+      metalness:.24
+    }),{shadow:false,...o});
+
+    const cx=+o.source?.[0]||0;
+    const cz=+o.source?.[1]||0;
+    const wave=new Float32Array(p.count);
+
+    for(let i=0;i<p.count;i++){
+      wave[i]=Math.hypot(p.getX(i)-cx,p.getZ(i)-cz);
+    }
+
+    p.setUsage(T.DynamicDrawUsage);
+    geo.computeBoundingSphere();
+    geo.boundingSphere.radius+=amp*2;
+    let last=-1;
+
+    effects.push({
+      _update(){
+        const t=globalTime();
+        if(last===t)return;
+        last=t;
+
+        for(let i=0;i<p.count;i++){
+          const x=p.getX(i),z=p.getZ(i),r=wave[i];
+          p.setY(i,amp*(
+            .32*Math.sin(13*x+8*z-2*t)
+            +.21*Math.cos(18*z-5*x+3*t)
+            +(o.source?Math.sin(36*r-9*t)/(1+4*r):0)
+          ));
+        }
+        p.needsUpdate=true;
+        geo.computeVertexNormals();
+      }
+    });
+
+    return obj;
+  }
+
+  // 深度テクスチャを使用する任意の被写界深度。
+  // 3Dだけに適用し、字幕・タイトル・図解には適用しない。
+  function renderPicture(){
+    const lens=curScene()?.def.optics??VIDEO.optics;
+
+    if(!lens||!(lens.blur>0&&lens.focus>0)||!renderer.capabilities.isWebGL2){
+      renderer.render(scene3,camera);
+      return;
+    }
+
+    const w=renderer.domElement.width;
+    const h=renderer.domElement.height;
+
+    if(!optics){
+      const rt=new T.WebGLRenderTarget(w,h,{
+        encoding:T.sRGBEncoding
+      });
+      rt.depthTexture=new T.DepthTexture(w,h,T.UnsignedIntType);
+
+      const u={
+        photo:{value:rt.texture},
+        depthTex:{value:rt.depthTexture},
+        stepUV:{value:new T.Vector2()},
+        params:{value:new T.Vector4()}
+      };
+
+      const pass=new T.Scene();
+      const cam=new T.OrthographicCamera(-1,1,1,-1,0,2);
+
+      const quad=new T.Mesh(
+        new T.PlaneGeometry(2,2),
+        new T.ShaderMaterial({
+          uniforms:u,
+          depthTest:false,
+          depthWrite:false,
+          toneMapped:false,
+
+          vertexShader:`
+            varying vec2 v;
+            void main(){
+              v=uv;
+              gl_Position=vec4(position.xy,0.,1.);
+            }
+          `,
+
+          fragmentShader:`
+            varying vec2 v;
+            uniform sampler2D photo,depthTex;
+            uniform vec2 stepUV;
+            uniform vec4 params;
+
+            float coc(vec2 p){
+              float z=texture2D(depthTex,p).x;
+              float invDepth=mix(
+                1./params.x,
+                1./params.y,
+                z
+              );
+              return clamp(
+                (abs(1.-params.z*invDepth)-params.w)*1.6,
+                0.,1.
+              );
+            }
+
+            void main(){
+              vec3 mid=texture2D(photo,v).rgb;
+              float r=coc(v);
+              vec3 sum=mid*mid;
+              float weight=1.;
+
+              if(r>.035){
+                vec2 dir=vec2(1.,0.);
+
+                for(int i=0;i<16;i++){
+                  dir=mat2(
+                    -.73737,.67549,
+                    -.67549,-.73737
+                  )*dir;
+
+                  vec2 q=v+dir*stepUV*r*
+                    sqrt((float(i)+.5)/16.);
+
+                  vec3 col=texture2D(photo,q).rgb;
+
+                  float k=smoothstep(.0,.55*r,coc(q))
+                    *(1.+2.*smoothstep(
+                      .75,1.,max(col.r,max(col.g,col.b))
+                    ));
+
+                  sum+=col*col*k;
+                  weight+=k;
+                }
+              }
+
+              gl_FragColor=vec4(sqrt(sum/weight),1.);
+            }
+          `
+        })
+      );
+
+      quad.frustumCulled=false;
+      pass.add(quad);
+      optics={rt,u,pass,cam};
+    }
+
+    const {rt,u,pass,cam}=optics;
+    rt.setSize(w,h);
+
+    const radius=clamp(lens.blur,0,10)*Math.min(w,h)/720;
+    u.stepUV.value.set(radius/w,radius/h);
+
+    u.params.value.set(
+      camera.near,
+      camera.far,
+      lens.focus,
+      clamp(lens.band??.08,0,.8)
+    );
+
+    renderer.setRenderTarget(rt);
+    try{
+      renderer.render(scene3,camera);
+    }finally{
+      renderer.setRenderTarget(null);
+    }
+
+    renderer.render(pass,cam);
+  }
+
   // root 直下の子のうち、指定したものだけを表示する（場面ごとのセット切り替え用）。
   function showOnly() {
     const set = new Set();
@@ -3348,7 +3764,7 @@ body.ctrl-hidden{cursor:none}
         }
         const auto=scene3.autoUpdate;
         scene3.autoUpdate=false;
-        try{renderer.render(scene3,camera);}
+        try{renderPicture();}
         finally{scene3.autoUpdate=auto;}
         return;
       }
@@ -3556,6 +3972,7 @@ body.ctrl-hidden{cursor:none}
       state: { time: 0, sceneTime: 0, sceneIndex: -1, sceneId: '', sceneDuration: 0, progress: 0, playing: false, line: null, speaker: '' },
       mat: mat, mesh: mesh, group: group, lathe: lathe, tube: tube, extrude: extrude, instances: instances,
       particles: particles, canvasTexture: canvasTexture, label: label, sky: sky, ground: ground,
+      garden: garden, outdoor: outdoor,
       fog: setFog, setBackground: setBackground, showOnly: showOnly, shadowArea: shadowArea,
       actor: actor, curve: performanceCurve, drawText: drawText, sound: soundApi(),
       clamp: clamp, lerp: lerp, smooth: smooth, ease: ease, range: range
@@ -3821,7 +4238,7 @@ body.ctrl-hidden{cursor:none}
         return;
       }
     }else{
-      renderer.render(scene3, camera);
+      renderPicture();
       composite(pdt);
     }
     if (thumbPending) captureThumb();
@@ -4436,6 +4853,98 @@ defineVideo({
   }]
 });
 </script>
+<script type="text/plain" id="sim-sample-garden">
+// OMNIMOTION_VIDEO_V1
+// OMNIMOTION_CPP_SCENE_V1
+defineVideo({
+  title:"水辺の朝",
+  summary:"濡れた苔岩の間を流れる水と、朝の光に揺れる草葉。",
+  aspect:"16:9",
+  background:0x354a32,
+  exposure:.79,
+  narration:false,
+  sounds:true,
+  grade:{vignette:.27,grain:.025},
+  optics:{focus:2.2,band:.11,blur:7},
+
+  setup(c){
+    c.shadowArea([0,0,0],3);
+
+    c.garden("water",{
+      width:4,
+      depth:4,
+      source:[-.2,0],
+      amplitude:.012
+    });
+
+    for(let i=0;i<14;i++){
+      const z=1.2-.44*(i>>1);
+      const s=i%2?1:-1;
+
+      c.garden("rock",{
+        seed:i+7,
+        wet:true,
+        moss:.48+.16*Math.sin(i),
+        position:[
+          s*(.82+.2*Math.sin(4*i)),
+          -.09,
+          z+.12*Math.cos(i)
+        ],
+        rotation:[0,i*2,.23*Math.sin(i)],
+        scale:[
+          .39+.13*Math.cos(i),
+          .31+.16*Math.cos(5*i),
+          .41
+        ]
+      });
+    }
+
+    for(const s of [-1,1]){
+      c.garden("grass",{
+        seed:8+s,
+        position:[s*1.17,.02,0],
+        width:.67,
+        depth:3.6,
+        height:.73,
+        wind:.13
+      });
+    }
+
+    c.garden("grass",{
+      position:[0,0,-1.8],
+      width:4,
+      depth:1,
+      count:600,
+      height:1.5,
+      wind:.09
+    });
+
+    c.lights.key.color.set(0xffefd0);
+    c.lights.rim.color.set(0xbad8ff);
+  },
+
+  scenes:[{
+    id:"pool",
+    title:"水辺の朝",
+    duration:8,
+    transition:{type:"fade",duration:1.2},
+    ambience:{name:"wind",volume:.08},
+    camera:{
+      from:{
+        position:[-.28,.63,2.15],
+        target:[0,.08,0],
+        fov:40
+      },
+      to:{
+        position:[.23,.47,2.06],
+        target:[-.1,.06,0],
+        fov:34
+      },
+      ease:"smooth"
+    }
+  }]
+});
+</script>
 <!-- SAMPLE_CHUNKS_END -->
 
 <script>
@@ -4462,6 +4971,8 @@ const NATIVE_SPEC=[
     'AI側で必ずコンパイル、全シーンのframe呼出しと出力範囲の検査を行い、生成した実バイト列をBase64化しソースとセットで埋め込む。ダミー禁止。コンパイルできない場合は明記する。映像の修正時は再ビルドしcppSourceとcppを同時に更新。台詞だけの変更なら再ビルド不要。',
     '旧仕様のcameraや3D用ctxの説明は無効。立体と映像はC++で描き、JSのsetup/update/drawは使わない。',
     '建築・街並みでは寸法をメートルで設計。柱脚、梁、庇裏、屋根の格子、窓枠を反復生成し、ガラスの奥に照明と室内を配置。足元の接地影、暖色の光だまり、空の反射、遠景の霞を表現。人や車の大きさを正しく合わせ、移動撮影で視差を見せる。画面外の部材を除外する。',
+    '自然物は作品固有のC++で実装する。草葉は先細りの曲面、岩場は多段階の座標ノイズによる形状変形、苔は法線方向と湿り気による分布、水面は時間変化する法線と視線角による反射率を使用する。水滴、風鈴、窓には空と周辺の近似反射を施す。',
+    'マクロ撮影では必要に応じてdepthMapとlensを実装する。風景では前景・中景・遠景の密度、霞、光の方向、接地影に重点を置く。草葉、水流、降雪、煙、発光は時刻から決定論的に再現する。GPU専用APIは使用しない。',
     '実物の看板は動画またはシーンにsigns:[{text:"長野駅",serif:true}]を指定。C++でextern "C" unsigned char* atlas()をexport。1024×1024の静的8bitアルファ配列を返す。アプリが初回とシーン変更時に1段1024×128、最大8段の文字を転送。C++で看板面に透視補正したUVで貼り、文字の縦横比と遮蔽を保つ。字幕や説明は別途typographyを使う。',
     '被写界深度は動画またはシーンのlens:{focus:45,band:0.1,blur:4}で任意指定。C++でextern "C" float* depthMap()をexportし、現フレームw*hの行順カメラ前方距離を返す。空は十分大きな値。focusは主役までの距離、bandは鮮明な範囲の比率、blurは短辺720pxでの半径上限9。使用する関数に-Wl,--export=atlas と-Wl,--export=depthMapを追加。不要な機能は指定しない。',
     '画面上の見出し・数値・説明はC++のビットマップ文字を禁止。各シーン直下にtypography:[{text:"見出し",at:0,duration:3,x:0.5,y:0.09,size:0.065,align:"center",color:"#ffffff",weight:700,serif:false}]を指定。x,yは画面比率でyは上端、sizeは画面幅比、alignはleft/center/right。秒単位、1行1要素。字幕やタイトルと重ねない。従来のlinesは維持。',
@@ -4474,6 +4985,7 @@ const NATIVE_SPEC=[
 const HYBRID_CREATE_TEXT=[
     '[描画方式: GPU描画＋C++演出]',
     '・先頭2行は // OMNIMOTION_VIDEO_V1 と '+CPP_FRAME_LINE+'。3D・人物はThree.js r128とctx.actor（主要人物はportraitV3＋identity）で作る。',
+    '・写実的な自然や街並みではLandscape V1を使用できる。ctx.gardenで草葉・苔岩・水面、ctx.outdoorで環境反射、opticsで深度に応じたピント差を作る。題材に不要な機能は使わない。主役固有の構造と質感は独自に造形する。',
     '・場面の構成・転換・合成はアプリのC++エンジンが担当するため、cpp・cppSource・Wasmのビルドは不要。camera:{manual:true} は使わず、通常の camera 指定（from/to・shots・orbit）で撮影する。'
 ].join('\n');
 // 全編C++（native）の新作で付ける人物の指示
@@ -4500,6 +5012,8 @@ const VERIFY_DELAY_MS = 2000;
 const INSTRUCTION_EXAMPLES = Object.freeze({
     create: [
         { label: '🌋 火山の噴火', text: '火山が噴火する仕組み（マグマだまり・火道・噴煙柱・火砕流）を、ドキュメンタリー映画のような空撮とクローズアップ、ナレーションで解説する動画にして' },
+        { label: '🌿 写実的な自然', text: '朝露をまとう草葉、苔むした岩、木漏れ日の渓流、竹の筧から落ちる水、ホタルの発光を、自然ドキュメンタリーのマクロ撮影のように描く。葉脈、水滴、環境反射、被写界深度、風の伝播を丁寧に作り込む。' },
+        { label: '🚃 日本の原風景', text: '日本の地方都市の夏。瓦屋根の住宅街、軽トラック、電柱と電線、用水路、踏切、田園を走る電車、風鈴を、写実的な3Dアニメーションで描く。建物の構造と生活感、空気遠近法、ガラスの反射、前景の視差を重視する。' },
         { label: '☕ カフェの会話劇', text: '雨の日のカフェで、久しぶりに再会した男女が近況を話す短編ドラマ。窓の外の雨、コーヒーの湯気、切り返しのカメラワークで、最後に少し心が温まる結末にして' },
         { label: '🚀 ロケット打ち上げ予告編', text: 'ロケット打ち上げを映画の予告編風に。カウントダウン、管制室の男女の会話、点火の閃光、上昇する機体を追うカメラ、迫力ある場面転換で' },
         { label: '🗣 英会話レッスン', text: '空港のチェックインカウンターでの英会話（男性の旅行者と女性のスタッフ）を、英語の音声と日本語訳の字幕で学べる動画にして。会話のあとに要点のテロップを出して' },
@@ -4507,6 +5021,7 @@ const INSTRUCTION_EXAMPLES = Object.freeze({
     ],
     modify: [
         { label: '🎥 カメラワーク強化', text: 'カメラワークをもっと映画的にして。ショットの大きさと角度に変化をつけ、動きに加減速をつけて' },
+        { label: '🌿 写実性を強化', text: '既存の脚本・音声・構成を維持し、3D造形と質感を大幅に高精細化。被写体の輪郭、微細凹凸、粗さの分布、環境反射、接地影、空気遠近法、前景・中景・遠景、必要なショットの被写界深度を作り込む。自然物は個体ごとに形状を変え、風、水、光の動きに物理的なつながりを持たせる。GPU描画作品では必要に応じてLandscape V1を使用する。' },
         { label: '🎞 場面転換を演出', text: '場面転換を内容に合わせて使い分け、つながりが自然で印象に残るようにして' },
         { label: '🗣 会話を自然に', text: 'セリフをもっと自然な話し言葉にして、間や相づち、感情の変化を加えて' },
         { label: '🎭 人物を高精細化', text: '主要人物をportraitV3へ移行。identityとbodyで顔立ち・年齢・髪・体格を作り分け、衣装、小道具、指先を作り込む。ctx.curveで視線、表情、重心、身振り、聞き手の反応に時間差と余韻をつける。歩幅と移動、顔の高さとカメラを合わせる。既存の個性、話者ID、声、脚本、シーン構成とスマホ性能予算を守り、シークで演技を再現する。' },
@@ -4620,6 +5135,16 @@ const RUNTIME_SPEC_TEXT = [
     '・ctx.particles({ count, size, color, spawn: (p)=>{}, step: (p, dt)=>bool, additive, fade, sizeAttenuation, parent }) → .setActive(bool)。p は x,y,z,vx,vy,vz,life,age,r,g,b,a,seed。速度は自動で加算され、step が false を返すと再生成（雨・雪・火の粉・煙・星屑・水しぶき）',
     '・ctx.sky({ top, horizon, bottom, stars: 個数, parent }) / ctx.ground({ size, color, parent }) / ctx.fog(color, near, far)（null で解除）/ ctx.setBackground(color)',
     '・ctx.shadowArea(center, radius) → 影の範囲を撮影場所に合わせる（既定は原点の付近）',
+    '■ Landscape V1（Three.js GPU描画専用の自然物・反射・光学API）',
+    '・ctx.garden("grass",{parent,position:[0,0,0],width:3,depth:2,height:.55,count:350,color:0x26370b,wind:.12,seed:12}) → 風に揺れる曲面の草葉を統合した1Mesh。width/depthは地面の範囲、heightは基準長、windは0〜.5、countは最大1600。1枚24三角形。根元が原点の高さ。風は自動更新。',
+    '・ctx.garden("rock",{parent,position:[0,0,0],rotation:[0,.7,.1],scale:[.45,.27,.38],color:0x615d54,mossColor:0x506520,moss:.6,wet:true,seed:42}) → 不規則な岩。scaleは各方向の概算半径。mossは0〜1。1個約3000三角形。近景は数個〜十数個とし、大量の遠景岩には軽量な独自形状を使う。',
+    '・ctx.garden("water",{parent,position:[0,0,0],width:4,depth:3,color:0x030b08,opacity:.94,amplitude:.012,source:[.2,-.1]}) → XZ平面の動く水面。sourceはローカル座標の着水点[x,z]で省略可。amplitudeは波高の基準m。波と環境反射は自動。水流本体や飛沫は必要に応じて別に作る。1面12800三角形。',
+    '・ctx.gardenの3種類は通常のMeshを返す。setupで一度だけ作る。各オブジェクトのparent、position、rotation、scale、visible、shadowに対応する。seedを固定し同じ場所を再現する。時刻による変形は自動で、updateで作り直さない。',
+    '・ctx.outdoor(.65) → 屋外を模した環境反射用の設定オブジェクト。ctx.mat("steel",{...ctx.outdoor(.8),roughness:.26}) のように展開する。強度は0〜3。実際の周囲の物体の鏡像ではなく、空・樹木・太陽の近似反射。金属、ガラス、濡れた物体に有効。夜間は使用を控える。',
+    '・ctx.mat("glass",{...ctx.outdoor(1.1),opacity:.23,roughness:.07,metalness:.12,clearcoat:1,clearcoatRoughness:.08}) で風鈴や露の反射を表現。透明物を何重にも重ねすぎず、縁や口の厚み、内部の形状を造形する。',
+    '・Three.js GPU作品ではdefineVideo直下または各scene直下にoptics:{focus:2.2,band:.1,blur:6}を指定できる。WebGL2で深度に基づく被写界深度を適用。focusはカメラ前方の合焦距離m、bandは鮮明に保つ範囲の比率0〜.8、blurは短辺720px基準の最大ぼかし半径0〜10。optics:falseでそのシーンだけ解除。省略時は無効。',
+    '・Three.jsのopticsは主に自然物の接写、人物、商品撮影に使用する。遠景の全景では原則オフ。カメラの移動に合わせてscene.update(ctx,t,dt,scene)でscene.optics.focusを絶対値として変更可能。scene.opticsを事前に定義する。字幕・タイトル・scene.drawはぼけない。透明物の深度はdepthWriteの設定に依存する。',
+    '・Three.jsでの推奨撮影値: 草葉と露はfocus:.25〜.8、band:.08〜.2、blur:5〜9。人物はfocus:.7〜3、blur:3〜6。風景はblur:0〜2。実際の座標と距離を計算して選択する。被写界深度はGPU負荷があるため全場面に機械的に使わない。',
     '・ctx.showOnly(obj, ...) → root 直下の子のうち指定したものだけ表示。場所ごとのセットを setup で別の Group に作り、各シーンの enter で切り替える',
     '・ctx.canvasTexture(w, h, (g2d, w, h)=>{}) / ctx.label(text, { size: 高さm, color, bg, serif, position, parent }) → 3D空間の看板文字',
     '■ 人物・俳優（ctx.actor）',
@@ -4676,6 +5201,33 @@ const QUALITY_TEXT = [
     '・カメラワーク: ドリーイン、クレーン、周回、パン、ティルト、プッシュイン、手持ち風の揺れ（shake）を、感情と情報の流れに合わせて使い分ける。動きは ease で加減速させ、target は必ず被写体に向ける。',
     '・場面転換: 時間経過は dissolve/fade、場所の切り替えは wipe/slide、驚き・衝撃は flash/whiteout/glitch、視点の集中は iris/zoom、会話の流れは cut。全シーンを同じ転換にしない。',
     '・美術: ctx.sky・ctx.fog・照明（ctx.lights・PointLight・SpotLight）で時間帯と空気感を作る。被写体は lathe・tube・extrude・instances でディテールを作り込み、箱の寄せ集めで済ませない。材質を描き分ける。',
+    '',
+    '[写実的な3D映像・造形品質の重点要件]',
+    '・写実的な作品では、実物の構造と材質、光の反応、周囲の空気感を設計する。画面に占める面積とカメラへの近さに応じて造形の予算を配分する。',
+    '・主役の造形は三段階で設計する。第一に遠目でも認識できる外形と比率、第二に構造を説明する部品と接合部、第三に表面の凹凸、縁の厚み、摩耗、微細な色むらを作る。主役を単純な基本形状だけで完成扱いにしない。',
+    '・同じ素材でも一様な色と粗さにしない。濡れた部分、乾いた部分、角、接触部分、雨だれ、埃、使用による摩耗を場所に応じて表現する。全面を同じノイズで汚さない。',
+    '・照明は太陽または窓などの主光、空からの環境光、地面や壁からの反射光、必要な輪郭光を分ける。主光の向きと影、空の明るい側、ハイライトの方向を合わせる。',
+    '・接地感を優先する。岩と地面、靴と床、タイヤと道路、柱と基礎の境界に接触影を置く。吊り下げ物には荷重を受ける糸や支持部を作る。物体の浮き、貫通、意図しない隙間を確認する。',
+    '・遠景には距離に応じた霞と彩度低下を入れる。近景・中景・遠景で輪郭の強さと情報量を変え、カメラ移動時に異なる視差を生む。近景の葉や窓枠が適度に画面端を横切る構図も使う。',
+    '・GPU描画の自然風景ではThree.js用のLandscape V1、ctx.garden、ctx.outdoor、opticsを適材適所で使用する。APIで不足する主役の形状は独自の曲面で補う。',
+    '',
+    '[題材別の写実表現・該当する項目だけ適用]',
+    '・草原、稲田: 葉は根元から立ち上がり、中央の折れや葉脈、先細り、重力によるたわみを持つ。背丈と向きに分布を与える。風は位置によって位相がずれ、根元より先端が大きく動く。稲穂は枝分かれした穂軸に籾を密集させ、重みで弓なりに垂らす。',
+    '・樹木、低木: 幹から枝、小枝、葉群へ分岐させる。葉群の内部を暗く、外側を明るくし、光の透過と隙間を作る。球体の塊だけで樹冠を表現しない。遠景では集合形状で簡略化する。',
+    '・朝露: 葉の曲面上に重力方向を意識した大小の水滴を配置する。表面張力で丸くなった滴、葉先のしずく、反射の白点、逆光の輝き、背景の柔らかなボケを組み合わせる。',
+    '・渓流、池、用水路: 水面の法線を時間変化させ、流れの方向と細かな波を重ねる。水底の石、水際の濡れ、反射、落ち込み、泡、飛沫を分ける。障害物の下流と着水点を意識する。水面を均一な青い板にしない。',
+    '・竹の筧、手水鉢: 竹の節、繊維方向、切断面、内壁、肉厚、斜めの切り口、縄の巻き付きを造形する。水流は吐出口から放物線状に落ち、落下につれて細くなる。水面と接する位置から波紋と飛沫を発生させる。',
+    '・石と苔: 石ごとに輪郭、扁平率、傾き、割れ目を変える。苔は上向きの面、湿った箇所、隙間に偏って分布させる。水際の石は乾いた石よりも反射を強める。',
+    '・風鈴、ガラス: 吹きガラスの膨らみ、口の肉厚、上部の穴、吊り糸、舌、短冊を別部品にする。花柄は曲面に沿わせ、背景の映り込みと透明感を併存させる。短冊はガラス本体より大きく、少し遅れて風に反応させる。',
+    '・昆虫、ホタル: 頭部、前胸、上翅、腹部を分ける。左右3対の脚は関節と先細りを持ち、触角、複眼、翅の合わせ目を描く。光る部分は腹部末端に限定し、近くの葉に弱い照り返しを加える。発光の立ち上がりと減衰に差をつける。',
+    '・日本の住宅街: 屋根の勾配、棟、瓦の反復、軒裏、破風、雨樋、窓の奥行き、サッシ、網戸、格子、室外機、道路の側溝、塀、植栽を距離に応じて実装する。家ごとに築年数と材質を変える。電線は電柱間で自重によりたわませる。',
+    '・街路、車両: 路面の粒状感、補修跡、停止線、排水溝、縁石を配置する。車両は窓枠、ガラス、タイヤ、ホイール、灯体、車体の曲面、地面への影を分ける。タイヤの回転角は移動距離と半径から求める。',
+    '・鉄道、車窓: 線路は中心曲線を基準に左右レール、枕木、道床、架線、架線柱を配置する。車両は曲線の接線方向を向ける。運転席からの映像では窓枠とワイパー、近景の高速な視差、遠景の山並み、架線の連続性を保つ。',
+    '・蒸気機関車: ボイラー、煙突、運転室、動輪、連結棒、前照灯、配管、連結器、客車の窓と室内灯を作り分ける。動輪の回転と連結棒の周期を同期し、発進と走行速度に応じて煙と蒸気の発生量を変える。',
+    '・雪景色: 積雪は上向きの面、屋根、枝、手すりに厚みを持たせる。降雪は距離の異なる複数層に分け、近い雪片は大きく速く、遠い雪片は小さくする。山並みと森林には寒色の霞を置き、前照灯や窓明かりの暖色と対比させる。',
+    '・マクロ撮影では対象の表面に焦点を合わせる。焦点の移動には動機を持たせ、主役を常にぼかしたままにしない。ピント、光、カメラ、被写体を同時に激しく動かさない。',
+    '・同じ形の大量配置は共有形状と一括描画を利用し、色、向き、寸法を変える。見えない内部や遠景の過剰な細分化を避け、主役に性能予算を集中する。',
+    '・参考画像が提供された場合は、画面に映る実際の被写体、構図、焦点位置、主光方向、材質、奥行きの層を読み取り、制作に反映する。SNSの操作ボタン、黒帯、投稿文などは映像内に再現しない。',
     '・人物造形: 新作の主役はportraitV3とidentityを使う。固有の骨格、体格、目鼻、肌、髪型、衣装、小道具で年代や生活を描く。独自造形も可。目線、体重移動、表情、指先、フォーカス対象を時間差で動かし、ctx.curveで演技の間を取る。顔には柔らかな主光と弱い反射光、髪には輪郭光を置く。スマホでは高精細人物はまず2人までを目安にする。',
     '・キャラクターの識別性: 主要人物を並べたとき、服装や髪色を隠しても顔だけで識別できる程度に造形を変える。全員の顔を同じ美的基準へ寄せず、輪郭、比率、目鼻立ち、加齢の個人差を表現する。',
     '・髪の自然さ: 作品の年代や人物の職業に合ったhairStyleを選択し、part、volume、fringeを人物ごとに調整する。全員を同じ短髪や同じ生え際にしない。髪の毛を多数の球や単純な箱で追加せず、必要なら頭部に沿った曲面と先細りの毛束で造形する。',
@@ -4862,7 +5414,7 @@ function getAudienceTexts(code) {
     const source = String(code || '');
     const texts = [];
     if(nativeFilm(source))texts.push(NATIVE_SPEC);
-    if(usesCppFrame(source))texts.push('全編C++描画の作品。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
+    if(usesCppFrame(source))texts.push('GPU描画＋C++演出の作品。Three.js r128とLandscape V1を使用可能。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
     if (/\bcast\s*:/.test(source)) texts.push(PRESERVE_TEXT);
     if (/\bextendVideo\s*\(/.test(source)) texts.push(PART_SPEC_TEXT);
     if (/\bbgm\s*:/.test(source)) texts.push(BGM_TEXT);
@@ -7833,7 +8385,8 @@ function createNewModel() {
 // サンプル一覧（追加はここへ）。parts は埋め込みデータ（script要素）のIDで、番号順につなぐと1本の動画コードになる。
 const SAMPLE_MODELS = Object.freeze([
     { id: 'comet', icon: '☄️', name: '彗星の夜', desc: '山の上の天文台で、博士と学生が76年ぶりの彗星を待つ短編（ナレーション＋男女の会話・シネスコ・効果音つき）', parts: ['sim-sample-comet'] },
-    { id: 'letter', icon: '🎭', name: '夜明けの返事', desc: 'C++ Portrait V3・表情と視線の変化を追う9秒の縦型映像', parts: ['sim-sample-letter'] }
+    { id: 'letter', icon: '🎭', name: '夜明けの返事', desc: 'C++ Portrait V3・表情と視線の変化を追う9秒の縦型映像', parts: ['sim-sample-letter'] },
+    { id: 'garden', icon: '🌿', name: '水辺の朝', desc: 'Landscape V1・苔岩、水面反射、波紋、草葉の揺れと被写界深度を使った8秒の映像', parts: ['sim-sample-garden'] }
 ]);
 
 function getSampleCode(sample) {
