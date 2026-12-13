@@ -539,6 +539,8 @@
             <div class="seg-row" id="opt-aspect" style="--cols:4"></div>
             <div class="seg-caption">長さの目安</div>
             <div class="seg-row" id="opt-length" style="--cols:4"></div>
+            <div class="seg-caption">描画方式</div>
+            <div class="seg-row" id="opt-render" style="--cols:2"></div>
             <label class="option-row"><input type="checkbox" id="prompt-sounds-mode" onchange="setCreateOption('sounds', this.checked)"><span>🔈 効果音・環境音つき（場面に合わせて合成で鳴らす）</span></label>
             <label class="option-row"><input type="checkbox" id="prompt-bgm-mode" onchange="setCreateOption('bgm', this.checked)"><span>🎼 場面ごとのBGMつき（独奏〜8重奏・AI自動編成）</span></label>
             <p class="section-desc" style="margin:4px 4px 0;">楽器や編成はAIが場面に合わせて選びます。指示欄で「弦楽四重奏」「壮大な8重奏」などと指定することもできます。</p>
@@ -648,6 +650,7 @@
             <li><b>長編</b>は「長さの目安」で「長編（分割）」を選ぶと、AIが複数のパートに分けて出力します。1パートずつ<b>🔁 AI反映</b>するとアプリ内でつながり、取り込むたびに続けて再生できます。続きは<b>🤖 指示</b>の「🎞 続きのパートを頼む」で依頼します。</li>
             <li><b>長いコード</b>は分割しなくても受け渡せます。AIがテキストファイルで出した回答は、<b>🔁 AI反映</b>（長押し）の「📂 AIのテキストファイルから反映」で取り込めます。AIへ送るときは「コードの送り方」で「テキストファイルで添付する」を選び、保存したファイルを添付します。</li>
             <li><b>⋯ その他 → 🌐 GitHubに公開</b>で、動画を再生専用のHTMLにしてGitHubへアップロードできます。リポジトリの GitHub Pages を有効にすると、表示されたURLで誰でも再生できます（トークンは Contents の書き込み権限が必要）。</li>
+            <li><b>描画方式</b>は、新規作成で選べます。「🎥 GPU描画＋C++演出」（標準）は高画質で、用意された人物モデル（portraitV3）を使えます。「🧮 全編C++」は上級者向けで、立体・人物をすべて作品固有のC++でCPU描画します。端末によっては解像度が下がります。</li>
             <li><b>BGM</b>は、新規作成で「🎼 場面ごとのBGMつき」を選ぶと、AIが場面に合わせて独奏〜8重奏の曲を作ります。今の動画に付けたいときは<b>🤖 指示</b>の「🎼 BGMを追加」を使います。BGMは画面に触れてから鳴り、音色の読み込みに通信が必要です（読み込めないときはBGMなしで再生）。</li>
             <li><b>🎻 楽器・編成の指定</b>はAI指示欄に「冒頭はピアノ独奏、中盤は弦楽四重奏、最後は壮大な八重奏」「全編をピアノとチェロの二重奏で」などと書いてください。指定がなければAIが選びます。多くの楽器を使用する場合は、最初の音色の読み込みに時間がかかることがあります。</li>
         </ol>
@@ -3638,7 +3641,7 @@ body.ctrl-hidden{cursor:none}
       const n=performance.now(),d=(n-this.last)/1000;this.last=n;return d;
     }};
     const modules=new Map();
-    let previous=null,image=null,lastTime=-1,lastSpeaker=-2,source='';
+    let previous=null,image=null,lastTime=-1,lastSpeaker=-2,source='',lastQuality=0;
     const ceiling=renderScale;
     let slow=0,fast=0,filtered=null,luma=null;
     let atlasKey=null,atlasScene=null,blurRow=null;
@@ -3761,9 +3764,11 @@ body.ctrl-hidden{cursor:none}
       if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
       const started=performance.now(),t=globalTime(),who=ctx.state.speaker;
       const speaker=who?Object.keys(VIDEO.cast||{}).indexOf(who)+1:0;
-      if(previous===s&&lastTime===t&&lastSpeaker===speaker&&image&&image.width===w&&image.height===h)return;
+      const quality=player.playing&&!recording?1:2;
+      if(previous===s&&lastTime===t&&lastSpeaker===speaker&&lastQuality===quality&&image&&image.width===w&&image.height===h)return;
       if(w>1280||h>1280||w*h>921600)throw Error('C++描画サイズ超過');
       surfaceAtlas(instance,s);
+      if(typeof instance.quality==='function')instance.quality(quality);
       const ptr=instance.frame(w,h,t,player.sceneT,player.idx,speaker);
       const mem=instance.memory.buffer,len=w*h*4;
       if(!Number.isInteger(ptr)||ptr<=0||ptr+len>mem.byteLength)throw Error('frameの画素領域が不正です');
@@ -3779,7 +3784,7 @@ body.ctrl-hidden{cursor:none}
           slow=fast=0;
         }
       }
-      previous=s;lastTime=t;lastSpeaker=speaker;
+      previous=s;lastTime=t;lastSpeaker=speaker;lastQuality=quality;
     };
     cppFrame=makeCppFrame();
   }
@@ -4462,8 +4467,19 @@ const NATIVE_SPEC=[
     '画面上の見出し・数値・説明はC++のビットマップ文字を禁止。各シーン直下にtypography:[{text:"見出し",at:0,duration:3,x:0.5,y:0.09,size:0.065,align:"center",color:"#ffffff",weight:700,serif:false}]を指定。x,yは画面比率でyは上端、sizeは画面幅比、alignはleft/center/right。秒単位、1行1要素。字幕やタイトルと重ねない。従来のlinesは維持。',
     '立体の品質要件。奥行きバッファを毎フレーム初期化し、近面クリッピングと透視補正を行う。曲面は頂点法線を補間。輪郭はエッジ付近で複数点の被覆率を評価。主光・環境光・反射光・接地影を分離し、粗さに応じた鏡面反射と面取りを施す。肌・布・金属の質感を区別する。線形空間で照明を計算し階調圧縮後にsRGB化。背景、中景、前景の視差を設計し、遠景は距離に応じてコントラストを下げる。負荷は画面外の除外と遠景の簡略化で抑える。',
     '長編は第2パート以降extendVideo形式を維持。新規シーンごとにcppとcppSourceを添えるか、同一パート内で共有する。既存シーンのモジュールは置き換えない。',
-    'JS側で使えるのはctx.state、ctx.data、ctx.TAU、ctx.sound、ctx.drawText、ctx.curve、ctx.clamp/lerp/smooth/ease/range。3D描画は必ずC++内で完結させる。'
+    'JS側で使えるのはctx.state、ctx.data、ctx.TAU、ctx.sound、ctx.drawText、ctx.curve、ctx.clamp/lerp/smooth/ease/range。3D描画は必ずC++内で完結させる。',
+    '任意で extern "C" void quality(float q) をexportすると、q=2（停止・録画）で高解像度、q=1（再生）で軽量に描き分けられる。内部で解像度を下げる場合も、q=2では渡されたw×hで描く。'
 ].join('\n');
+// 新作の描画方式（GPU描画＋C++演出）で付ける指示
+const HYBRID_CREATE_TEXT=[
+    '[描画方式: GPU描画＋C++演出]',
+    '・先頭2行は // OMNIMOTION_VIDEO_V1 と '+CPP_FRAME_LINE+'。3D・人物はThree.js r128とctx.actor（主要人物はportraitV3＋identity）で作る。',
+    '・場面の構成・転換・合成はアプリのC++エンジンが担当するため、cpp・cppSource・Wasmのビルドは不要。camera:{manual:true} は使わず、通常の camera 指定（from/to・shots・orbit）で撮影する。'
+].join('\n');
+// 全編C++（native）の新作で付ける人物の指示
+const NATIVE_PERSON_TEXT='・人物はC++で自作する。輪郭・目鼻・髪・衣服を曲面で造形し、球と円柱だけの寄せ集めにしない。';
+// 全編C++（native）の新作で、Three.jsや人物APIに関する矛盾する行を除くための判定
+const NATIVE_STRIP_RE=/(?:Three\.js|THREE\.|BufferGeometry|portraitV[23]|ctx\.(?:actor|mesh|group|lathe|sky|camera|tube|extrude|instances|particles|showOnly)|camera\.shots|identity|hairStyle|人物例|V3の目の高さ|bodyは各倍率|髪の調整|Portrait Identity|■ 人物・俳優|共通API|生成例|表情例|smile は|身長は約|歩行例|発話中の口|既存人物を高精細化|^・a\.)/i;
 function usesCppFrame(code){
     return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_CPP_SCENE_V1[ \t]*(?:\r?\n|$)/.test(code);
 }
@@ -4530,6 +4546,10 @@ const CREATE_MODES = Object.freeze({
         { value: 'medium', label: '約1分', text: '全体で約60〜80秒（6〜9シーン）' },
         { value: 'long', label: '約2〜3分', text: '全体で約2〜3分（10〜16シーン）' },
         { value: 'longSplit', label: '長編\n（分割）', text: '全体で約5〜10分（1パート6〜8シーン、3〜6パートに分けて出力）', split: true }
+    ],
+    render: [
+        { value: 'hybrid', label: '🎥 GPU描画＋C++演出\n（高画質・人物モデル使用可）' },
+        { value: 'native', label: '🧮 全編C++\n（上級・CPU描画）' }
     ]
 });
 
@@ -4895,12 +4915,13 @@ const appState = {
     promptAttachModeTouched: false,
     consultAttachModeTouched: false,
     recovery: null,
-    createOptions: { mode: 'mixed', aspect: '16:9', length: 'medium', sounds: true, bgm: false },
+    createOptions: { mode: 'mixed', aspect: '16:9', length: 'medium', sounds: true, bgm: false, render: 'hybrid' },
     loadErrorToken: '',
     pendingLoadIssue: '',
     truncatedModel: '',
     nextReflectIsNew: false,
     pendingCppCreation: false,
+    pendingRenderMode: 'hybrid',
     nextNewInstruction: '',
     lastCopiedPrompt: '',
     pendingRecord: false,
@@ -5529,6 +5550,7 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
     const mode = findCreateChoice('mode', options.mode).value;
     const aspect = findCreateChoice('aspect', options.aspect);
     const length = findCreateChoice('length', options.length);
+    const native = findCreateChoice('render', options.render).value === 'native';
     return [
         'あなたは映画監督・脚本家・撮影監督・モーショングラフィックスデザイナーを兼ねるエンジニアです。OMNIMOTION 用の動画コードを一から作成してください。字幕とナレーション（話者ごとの声）がつき、映画のようなカメラワークと場面転換で見せるコードベースの動画です。',
         '[作りたい動画]\n' + (instruction.trim() || '身近な不思議を1つ選び、短編ドキュメンタリーとして楽しく学べる動画を作ってください。'),
@@ -5544,11 +5566,12 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
         length.split ? PART_SPEC_TEXT : '',
         length.split ? SPLIT_CREATE_TEXT : '',
         CREATE_OUTPUT_TEXT,
-        NATIVE_SPEC,
+        native ? NATIVE_SPEC : HYBRID_CREATE_TEXT,
+        native ? NATIVE_PERSON_TEXT : '',
         FILE_OUTPUT_TEXT
     ].filter(Boolean).map(item=>{
-        if(![MODE_TEXTS[mode],QUALITY_TEXT,RUNTIME_SPEC_TEXT].includes(item))return item;
-        return item.split('\n').filter(line=>!/(?:Three\.js|THREE\.|portraitV[23]|ctx\.(?:actor|mesh|group|lathe|sky|camera|tube|extrude|instances|particles|showOnly)|camera\.shots)/i.test(line)).join('\n');
+        if(!native||![MODE_TEXTS[mode],QUALITY_TEXT,RUNTIME_SPEC_TEXT].includes(item))return item;
+        return item.split('\n').filter(line=>!NATIVE_STRIP_RE.test(line)).join('\n');
     }).join('\n\n');
 }
 
@@ -5722,7 +5745,7 @@ function renderInstructionChips() {
 
 // 新規作成の選択肢（声の構成・画面の形・長さ）を CREATE_MODES から描画する。
 function renderCreateOptions() {
-    [['mode', 'opt-mode'], ['aspect', 'opt-aspect'], ['length', 'opt-length']].forEach(([group, id]) => {
+    [['mode', 'opt-mode'], ['aspect', 'opt-aspect'], ['length', 'opt-length'], ['render', 'opt-render']].forEach(([group, id]) => {
         const row = $(id);
         row.replaceChildren();
         CREATE_MODES[group].forEach(item => {
@@ -6006,6 +6029,7 @@ function copyNewModelPrompt() {
         rememberCopiedPrompt(prompt);
         appState.nextReflectIsNew = true;
         appState.pendingCppCreation = true;
+        appState.pendingRenderMode = appState.createOptions.render === 'native' ? 'native' : 'hybrid';
         appState.nextNewInstruction = instruction;
         afterPromptCopied(instruction);
     });
@@ -6031,6 +6055,7 @@ function copyPrimaryPrompt() {
     const prompt = hasCode ? buildModifyPrompt(instruction, getCode(), appState.promptAttachMode) : buildCreatePrompt(instruction);
     copyText(prompt, hasCode ? '修正指示をコピーしました' : '作成指示をコピーしました', () => {
         appState.pendingCppCreation = !hasCode;
+        if (!hasCode) appState.pendingRenderMode = appState.createOptions.render === 'native' ? 'native' : 'hybrid';
         rememberCopiedPrompt(prompt);
         afterPromptCopied(instruction);
     });
@@ -6392,13 +6417,24 @@ function applyFullModel(code, raw) {
         if (!confirm(message)) return false;
     }
     const treatAsNew = decideTreatAsNewModel(current, code, treatAsNewRequested);
-    const required=treatAsNewRequested||(!current.trim()&&appState.pendingCppCreation)||(!treatAsNew&&nativeFilm(current));
-    if(required&&!nativeFilm(code)){
+    const creating=treatAsNewRequested||(!current.trim()&&appState.pendingCppCreation);
+    const wantNative=creating?appState.pendingRenderMode==='native':(!treatAsNew&&nativeFilm(current));
+    if(wantNative&&!nativeFilm(code)){
         openFixModal();
-        showFixError('新作はC++専用の先頭2行とコンパイル済みcppが必要です。');
+        showFixError(creating?'「全編C++」を選んだ新作には、C++専用の先頭2行とコンパイル済みcppが必要です。':'C++専用作品の先頭2行とコンパイル済みcppを維持してください。');
         appState.nextReflectIsNew=treatAsNewRequested;
         appState.nextNewInstruction=newInstructionText;
         return false;
+    }
+    if(creating&&!wantNative){
+        if(nativeFilm(code)){
+            openFixModal();
+            showFixError('「GPU描画＋C++演出」を選んだ新作に、全編C++の作品が返ってきました。先頭2行を // OMNIMOTION_VIDEO_V1 と '+CPP_FRAME_LINE+' にして、Three.jsとctx.actorで作り直すようAIに依頼してください。');
+            appState.nextReflectIsNew=treatAsNewRequested;
+            appState.nextNewInstruction=newInstructionText;
+            return false;
+        }
+        code=withCppFrame(code);
     }
     if(!nativeFilm(code)&&current.trim()&&!treatAsNew&&usesCppFrame(current))code=withCppFrame(code);
     appState.pendingCppCreation=false;
