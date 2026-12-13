@@ -4170,10 +4170,13 @@ body.ctrl-hidden{cursor:none}
       rg.addColorStop(0, 'rgba(0,0,0,0)'); rg.addColorStop(1, 'rgba(0,0,0,' + vig + ')');
       g.save(); g.fillStyle = rg; g.fillRect(0, 0, W, H); g.restore();
     }
-    const gn = clamp(Number(gr.grain) || 0, 0, 1);
+    const gn = clamp(Number(gr.grain) || 0, 0, 1)
+      * (filmCPU ? 0.1 : 1);
     if (gn > 0) {
       g.save(); g.globalCompositeOperation = 'overlay'; g.globalAlpha = gn * 0.5;
-      const ox = Math.floor(Math.random() * 256), oy = Math.floor(Math.random() * 256);
+      const grainFrame = filmCPU ? Math.floor(globalTime() * 24) : 0;
+      const ox = filmCPU ? (Math.imul(grainFrame, 73) & 255) : Math.floor(Math.random() * 256);
+      const oy = filmCPU ? (Math.imul(grainFrame, 151) & 255) : Math.floor(Math.random() * 256);
       g.translate(-ox, -oy);
       g.fillStyle = g.createPattern(grain, 'repeat'); g.fillRect(0, 0, W + 256, H + 256);
       g.restore();
@@ -4729,22 +4732,21 @@ body.ctrl-hidden{cursor:none}
     let slow=0,fast=0,filtered=null,luma=null;
     let atlasKey=null,atlasScene=null,blurRow=null;
 
-    // Native CPU Quality V2
-    // 従来作品は既存の倍率制御を維持。
-    // nativeScale:"host" の作品だけ本体管理へ移行する。
+    // Native CPU Quality V3
+    // 画質を優先し、出力解像度の100%から開始する。
+    // 持続的な高負荷時だけ小幅に解像度を調整する。
     const cpuQualityConfig=Object.freeze({
       levels:Object.freeze([
-        .25,.3125,.375,.4375,.5,
-        .5625,.625,.75,.875,1
+        .875,.9375,1
       ]),
-      initialLevel:4,
-      emaWeight:.12,
-      maxSampleMs:150,
-      downMs:37,
-      upMs:19,
-      downFrames:6,
-      upFrames:48,
-      warmupFrames:5,
+      initialLevel:2,
+      emaWeight:.09,
+      maxSampleMs:300,
+      downMs:100,
+      upMs:58,
+      downFrames:24,
+      upFrames:24,
+      warmupFrames:12,
       reportInterval:1000
     });
 
@@ -4764,7 +4766,8 @@ body.ctrl-hidden{cursor:none}
       drawSamples:0,
       lastPlayback:'',
       lastReport:'',
-      lastAA:null
+      lastAA:null,
+      lastDrawMode:''
     };
 
     function resetCpuLoad(){
@@ -4797,9 +4800,9 @@ body.ctrl-hidden{cursor:none}
 
       if(++q.samples<cfg.warmupFrames)return;
 
-      q.slowFrames=q.average>cfg.downMs&&cost>30
+      q.slowFrames=q.average>cfg.downMs&&cost>85
         ?q.slowFrames+1:0;
-      q.fastFrames=q.average<cfg.upMs&&cost<27
+      q.fastFrames=q.average<cfg.upMs&&cost<72
         ?q.fastFrames+1:0;
 
       if(q.slowFrames>=cfg.downFrames&&q.level>0){
@@ -4821,15 +4824,12 @@ body.ctrl-hidden{cursor:none}
       const mode=recording?'record':
         player.playing?'play':'still';
 
-      if(q.lastManaged!==managed||q.lastMode!==mode){
+      if(q.lastManaged!==managed||q.lastMode!==mode||previous!==s){
         resetCpuLoad();
         resetCpuMeasurement(now);
         slow=fast=0;
-
-        if(q.lastManaged!==managed){
-          q.level=cpuQualityConfig.initialLevel;
-        }
-
+        q.level=cpuQualityConfig.initialLevel;
+        renderScale=ceiling;
         q.lastManaged=managed;
         q.lastMode=mode;
       }
@@ -4846,10 +4846,7 @@ body.ctrl-hidden{cursor:none}
         return;
       }
 
-      if(previous!==s||lastQuality!==1){
-        renderScale=ceiling;
-        slow=fast=0;
-      }
+      renderScale=clamp(renderScale,.875*ceiling,ceiling);
     }
 
     // 任意の作品側診断API。
@@ -4922,12 +4919,13 @@ body.ctrl-hidden{cursor:none}
             ?q.fps>0?q.fps.toFixed(1):'計測中'
             :'停止中'
         ),
-        '解像度管理　'+(managed?'本体管理 V2':'従来互換'),
+        '解像度管理　'+(managed?'本体管理 V3・画質優先':'従来互換・画質優先'),
         'AA　'+(
           sourceAA?'作品側を優先':
           w<3||h<3?'小画像のため省略':
-          '本体・方向適応型 V2'
+          '本体・方向適応型 V3＋微細ノイズ低減'
         ),
+        '画質方針　高精細・解像度下限87.5%',
         'quality　'+(
           typeof e.quality==='function'
             ?quality:'未実装（要求値 '+quality+'）'
@@ -5010,9 +5008,10 @@ body.ctrl-hidden{cursor:none}
       }
       return img;
     }
-    // Edge Adaptive AA V2
-    // 3×3輝度勾配で輪郭の向きを決定し、
-    // 接線方向の段差に応じて法線方向へ限定的に補間する。
+    // Edge Adaptive AA V3
+    // 画質優先の方向適応型輪郭補正。
+    // 弱い色むらは局所処理し、強い輪郭は接線方向に探索する。
+    // 時間方向の画像合成を行わず、残像やシーク時の混入を防ぐ。
     // 元のWasm画素には書き込まない。
     function antialias(src,w,h,sourceAA){
       if(!filtered||filtered.width!==w||filtered.height!==h){
@@ -5045,8 +5044,31 @@ body.ctrl-hidden{cursor:none}
           const hi=Math.max(c,l,r,u,b);
           const span=hi-Math.min(c,l,r,u,b);
 
-          // 平坦領域と弱い質感は早期除外。
-          if(span<Math.max(12,hi*.09))continue;
+          // 低コントラスト領域の微細な粒状ノイズを低減する。
+          // チャンネルごとの色差も確認し、色境界の混入を抑制。
+          if(span<22){
+            const mix=.68*Math.min(1,(22-span)/10);
+            const row=4*w;
+            const base=4*i;
+
+            for(let m=base;m<base+3;m++){
+              const v=p[m];
+              const a=p[m-4]-v;
+              const z=p[m+4]-v;
+              const top=p[m-row]-v;
+              const bot=p[m+row]-v;
+
+              const delta=Math.max(
+                abs(a),abs(z),abs(top),abs(bot)
+              );
+
+              const weight=.25*mix*
+                Math.max(0,Math.min(1,(24-delta)/10));
+
+              d[m]=v+weight*(a+z+top+bot);
+            }
+            continue;
+          }
 
           const nw=Y[i-w-1],ne=Y[i-w+1];
           const sw=Y[i+w-1],se=Y[i+w+1];
@@ -5086,25 +5108,47 @@ body.ctrl-hidden{cursor:none}
           const pos=vertical?y:x;
           const size=vertical?h:w;
 
-          // 浅い傾きの線は2画素先まで限定探索。
-          if(!step&&pos>=2&&pos+2<size){
-            step=.45*Math.max(
-              0,
-              sign*(Y[i-2*t]-c),
-              sign*(Y[i+2*t]-c),
-              sign*(Y[j]-Y[j-2*t]),
-              sign*(Y[j]-Y[j+2*t])
+          // 接線方向の最大6画素先まで探索する。
+          // 電線、レール、屋根、建物などの浅い傾斜を補正。
+          // 遠い段差ほど寄与率を下げ、過剰なぼけを抑える。
+          for(let dist=2;dist<=6&&step<span*.8;dist++){
+            const off=dist*t;
+
+            const left=pos>=dist
+              ?Math.max(
+                sign*(Y[i-off]-c),
+                sign*(Y[j]-Y[j-off])
+              ):0;
+
+            const right=pos+dist<size
+              ?Math.max(
+                sign*(Y[i+off]-c),
+                sign*(Y[j]-Y[j+off])
+              ):0;
+
+            step=Math.max(
+              step,
+              (7-dist)/7*Math.max(left,right)
             );
           }
 
           if(!step)continue;
 
-          // 両側に強い輝度差がある細線は中心の濃度を保護する。
-          const thin=a*z>0&&Math.min(abs(a),abs(z))>span*.45;
+          // 細線そのものと、その隣接画素を別々に保護する。
+          const thin=a*z>0&&
+            Math.min(abs(a),abs(z))>span*.45;
 
-          const f=(thin?.11:.29)
+          const cross=vertical?x:y;
+          const limit=vertical?w:h;
+
+          const nearThin=cross>=2&&cross+2<limit&&
+            abs(Y[j+k]-c)<span*.25;
+
+          const strength=thin?.14:nearThin?.08:.36;
+
+          const f=strength
             *Math.min(1,step/span)
-            *Math.min(1,(span-10)/36);
+            *Math.min(1,(span-20)/42);
 
           const offset=k*4;
           const base=i*4;
@@ -5157,7 +5201,8 @@ body.ctrl-hidden{cursor:none}
 
       const t=globalTime(),who=ctx.state.speaker;
       const speaker=who?Object.keys(VIDEO.cast||{}).indexOf(who)+1:0;
-      const quality=player.playing&&!recording?1:2;
+      // 再生・停止・録画のすべてで高品質描画を要求する。
+      const quality=2;
 
       if(
         previous===s&&
@@ -5165,10 +5210,12 @@ body.ctrl-hidden{cursor:none}
         lastSpeaker===speaker&&
         lastQuality===quality&&
         cpuQualityState.lastAA===sourceAA&&
+        cpuQualityState.lastDrawMode===cpuQualityState.lastMode&&
         image&&image.width===w&&image.height===h
       )return;
 
       cpuQualityState.lastAA=sourceAA;
+      cpuQualityState.lastDrawMode=cpuQualityState.lastMode;
       if(w>1280||h>1280||w*h>921600)throw Error('C++描画サイズ超過');
       surfaceAtlas(instance,s);
       if(typeof instance.quality==='function')instance.quality(quality);
@@ -5195,13 +5242,20 @@ body.ctrl-hidden{cursor:none}
           // 本体管理作品。次のフレームから倍率を変更する。
           adaptCpuResolution(cost);
         }else{
-          // 既存作品の倍率制御と下限を維持する。
-          slow=cost>42?slow+1:Math.max(0,slow-1);
-          fast=cost<24?fast+1:0;
-          if(slow>=12||fast>=45){
+          // 従来作品にも画質優先の倍率調整を適用する。
+          // 一時的な負荷上昇では解像度を下げない。
+          slow=cost>cpuQualityConfig.downMs
+            ?slow+1:Math.max(0,slow-2);
+          fast=cost<cpuQualityConfig.upMs?fast+1:0;
+
+          if(
+            slow>=cpuQualityConfig.downFrames||
+            fast>=cpuQualityConfig.upFrames
+          ){
             renderScale=clamp(
-              renderScale+(slow>=12?-.1:.1)*ceiling,
-              .8*ceiling,ceiling
+              renderScale+
+                (slow>=cpuQualityConfig.downFrames?-.0625:.0625)*ceiling,
+              .875*ceiling,ceiling
             );
             slow=fast=0;
           }
@@ -6205,7 +6259,9 @@ function nativeFilm(code){
     return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_NATIVE_V1[ \t]*(?:\r?\n|$)/.test(code);
 }
 const NATIVE_SPEC=[
-    '【全編C++専用仕様・CPU画質基準V2。描画に関する旧仕様より優先】',
+    '【全編C++専用仕様・CPU画質基準V3。画質優先。描画に関する旧仕様より優先】',
+    '最重要方針。フレームレート確保のために輪郭、細線、陰影、質感、実描画解像度を過度に犠牲にしない。多少の処理落ちを許容し、静止画として拡大しても自然な高精細映像を目指す。',
+    '画面全体のランダムな粒状感、砂状のディザ、時間ごとに変化する画素ノイズを原則使用しない。フィルム粒子は明示的な演出指示がある場合を除きgrade.grainを0とする。素材の質感は物体座標に固定した連続ノイズや法線、粗さの変化で表現する。',
     '新規作成・全文再作成では先頭2行は順番に // OMNIMOTION_VIDEO_V1 と '+NATIVE_LINE+' 。その後defineVideoを1回呼ぶ。動画は単一のJSテキストファイルで納品。',
     '既存作品の修正では先頭2行と既存の全編C++方式を維持し、指定された修正パッチ形式を優先する。続編では既存の長編仕様に従い、extendVideoによる追加パートだけを出力する。先頭2行やdefineVideoを重ねて出力しない。',
     '立体造形、頂点生成、投影、隠面処理、材質、光、人物、動物、粒子、カメラを作品固有のC++で実装。Three.js、ctx.actor、ctx.mesh、DOM、外部読込は禁止。字幕・声・転換・音楽・再生はアプリが担当。',
@@ -6223,24 +6279,27 @@ const NATIVE_SPEC=[
     '立体の品質要件。奥行きバッファを毎フレーム初期化し、近面クリッピングと透視補正を行う。曲面は頂点法線を補間。輪郭はエッジ付近で複数点の被覆率を評価。主光・環境光・反射光・接地影を分離し、粗さに応じた鏡面反射と面取りを施す。肌・布・金属の質感を区別する。線形空間で照明を計算し階調圧縮後にsRGB化。背景、中景、前景の視差を設計し、遠景は距離に応じてコントラストを下げる。負荷は画面外の除外と遠景の簡略化で抑える。',
     '長編は第2パート以降extendVideo形式を維持。新規シーンごとにcppとcppSourceを添えるか、同一パート内で共有する。既存シーンのモジュールは置き換えない。',
     'JS側で使えるのはctx.state、ctx.data、ctx.TAU、ctx.sound、ctx.drawText、ctx.curve、ctx.clamp/lerp/smooth/ease/range。3D描画は必ずC++内で完結させる。',
-    '【画質基準V2・解像度の管理】',
+    '【画質基準V3・解像度の管理】',
     '新規の全編C++作品と全面再作成作品では、原則としてdefineVideo直下に nativeScale:"host" を明示する。必要なら各scene直下にも同じ指定が可能。既存作品で指定がない場合は従来互換となる。',
     'nativeScale:"host" は本体が実描画解像度を管理する契約である。frameに渡されたw,hを、そのまま3D投影、ラスタライズ、色バッファ、深度バッファの実描画寸法にする。',
-    '本体は9:16の場合、通常再生を原則360×640付近から開始し、描画時間を実測して段階的に上下させる。停止時および録画時は従来の出力解像度とquality(2)を使用する。',
+    '本体は9:16の場合、通常再生を720×1280から開始する。16:9では1280×720から開始する。持続的な高負荷時だけ93.75%、87.5%へ段階的に調整する。停止および録画は100%。通常再生、停止、録画のすべてでquality(2)を要求する。',
     '本体管理作品では、C++内部でw,hをさらに1/2、1/3、1/4などへ縮小してから拡大する処理を禁止する。画素数の閾値で縮小率を切り替える実装、固定低解像度の内部画面、負荷制御が逆転する実装も禁止する。',
-    'extern "C" void quality(float q) をexportすることを推奨する。q=1は通常再生、q=2は一時停止・録画。どちらも渡されたw×hで描く。qは影、反射、遠景、曲面分割、輪郭サンプル数等の品質調整に使う。',
+    'extern "C" void quality(float q) をexportすることを推奨する。q=2を通常再生、停止、録画共通の高画質設定とする。q=1は旧ランタイムとの互換用に維持する。どちらも渡されたw×hで描く。q=2では輪郭、影、反射、曲面、細線の品質を優先する。qualityは毎フレーム呼ばれるため、同じ値で大規模な再初期化を行わない。',
     '最大1280×1280の各辺制約と最大921600画素の範囲で、任意の正のw,hに対応する。奇数寸法や倍率変更にも対応し、固定幅や特定の縦横比を前提とした配列アクセスを避ける。',
     '色・深度・作業バッファは固定上限または必要容量で再利用し、毎フレームの大規模な確保・解放を避ける。解像度変更時は行幅、投影、深度、クリッピング範囲をすべて更新する。',
     '【サブピクセル精度とアンチエイリアス】',
     '投影後の頂点座標はfloat等で小数部を保持し、画素走査範囲の算出以外で早期に整数へ丸めない。画素中心は原則(x+0.5,y+0.5)とする。',
     '三角形の辺関数と重心座標を用いて境界を判定する。共有辺の二重描画や隙間を防ぐため、一貫した辺の包含規則を使う。近クリップ面をまたぐ形状を適切にクリップする。',
-    '輪郭には計算量に応じてcoverage AA、輪郭限定の2〜4サンプルのマルチサンプリング、解析的な被覆率計算を選択する。三角形内部の完全被覆画素は通常の1サンプル描画を優先する。',
+    '輪郭には解析的なcoverage AAまたは輪郭限定の4〜8サンプルのマルチサンプリングを優先する。サンプル位置は画素内に分散した固定配置とし、毎フレーム乱数で変更しない。三角形内部の完全被覆画素は1サンプルでもよい。',
+    '近景の人物、顔、髪、車体、車輪、建物の斜線、橋梁、架線、レール、ガラスの縁は特に輪郭品質を重視する。微小三角形や1画素未満の線が画素中心を通らない場合も被覆率を求めて描画する。',
+    '必要に応じて作品内部で高品質な部分スーパーサンプリングを実装する。2倍の縦横解像度相当の4サンプル以上を評価し、線形色空間で平均して出力する。最終frameとdepthMapの寸法は必ず指定されたw×hへ戻す。追加バッファの容量を事前に検算する。',
+    '鏡面反射、木の葉、水面、金属の細いハイライトは投影面積に合わせて粗さと反射強度を調整し、1画素だけが明滅する現象を抑える。遠景の繰り返し模様は事前平均化し、移動時のモアレを抑制する。',
     '深度差が大きな前景と背景の境界でも輪郭AAを行う。深度差が大きいことだけを理由に輪郭補正を無効化しない。',
     '不透明物体の前後関係を維持する。境界の複数サンプルごとに深度を比較して解決する方式、または同等の可視性を保証する方式を使用する。部分被覆色を混ぜた直後に画素全体を前景深度で塞ぐ実装による黒縁、背景の欠損、描画順依存を避ける。',
     'depthMapは引き続きframeに対応するw×hの深度情報を返す。輪郭の多重サンプル処理後も被写界深度に適切な代表深度を維持し、背景の誤混入を抑える。',
     '電線、架線、手すり、レール、枕木、細い棒、アンテナ、毛髪、衣服の縫い目は線分からの距離や投影幅に基づく解析的なcoverageを用いる。1画素未満の幅も被覆率として表現し、整数座標の点列のみに依存しない。',
     '全面に均一なぼかしをかけない。人物の目、瞳、眉、口元、髪の生え際、衣服の境界、車体の反射線を保護する。輪郭改善と局所コントラストを両立する。',
-    '本体は既定で方向適応型の軽量AAを適用し、その後に被写界深度を処理する。字幕、タイトル、操作UIは対象外。',
+    '本体は既定で方向適応型AA V3と低コントラスト領域の微細ノイズ低減を適用し、その後に被写界深度を処理する。字幕、タイトル、操作UIは対象外。作品側でも投影段階のサブピクセル精度と輪郭被覆率を確保する。本体の後処理だけに依存しない。',
     '作品側ですでに十分な輪郭AAを実装し、通常再生と停止・録画の両方で品質を確認した場合のみ、defineVideoまたはscene直下に nativeAA:"source" を明示して本体のAAを省略できる。未実装の場合や部分的なAAだけの場合はこの指定を付けない。',
     '【曲面、人物、時間方向の安定性】',
     '球体、顔、頭部、人体、肩、手指、樹木、車輪、車体、屋根、橋梁等は画面上の投影サイズに応じて曲面分割数を調整する。近景のシルエットの角張りを防ぎ、滑らかな曲面は頂点法線の補間と正規化を行う。',
@@ -6248,8 +6307,8 @@ const NATIVE_SPEC=[
     '乱数は固定シードと物体固有の識別子に基づいて再現可能にする。毎フレーム変化する輪郭ノイズ、画素単位のちらつき、サブピクセルの移動に伴う細線の消失を抑える。時間依存の揺らぎは連続関数で表現する。',
     'テクスチャや細かな繰り返し模様は遠景で周波数を落とし、必要に応じて事前フィルタや簡易Mip相当の平均化を行う。道路、線路、窓、柵、葉のモアレを軽減する。',
     '【性能予算】',
-    'スマートフォンでの再生を優先する。遠景LOD、視錐台カリング、裏面除去、隠面除去、画面外の走査範囲除外、早期深度判定、変換済み頂点の共有、静的な計算結果の再利用を先に行う。',
-    '重い照明計算、反射、影、樹木の葉、群衆、遠景の構造物は投影サイズと可視性に応じて軽量化する。全面の重いスーパーサンプリングを標準にしない。負荷削減のために本体管理下の実描画寸法を変更しない。',
+    'スマートフォンで動作する範囲で画質を最優先する。多少のフレームレート低下を許容する。視錐台カリング、裏面除去、隠面除去、画面外の走査範囲除外、早期深度判定、変換済み頂点の共有、静的な計算結果の再利用を先に行う。',
+    '主役の輪郭、曲面、反射、影、細線の品質を維持する。高負荷な場合は不可視部分の計算削減、遠景の事前フィルタ、タイル処理、輪郭限定の多重サンプリングを優先する。負荷削減のために本体管理下の実描画寸法を変更しない。メモリ不足や長時間の操作不能を避ける。',
     '【実測診断API・任意】',
     '作品内部の実際のラスタライズ寸法を診断表示する場合は、extern "C" int omniRasterSize() をexportし、直近の実描画幅を上位16bit、実描画高さを下位16bitに格納して返す。例として、実描画変数がW,Hなら return (W<<16)|(H&65535); とする。取得できない場合は0を返す。推定値を報告しない。',
     '【既存作品の修正・続編・再作成】',
@@ -7499,7 +7558,7 @@ function buildNextPartPrompt(instruction, code, mode) {
         ...(wantsBgmText(instruction, code) ? [BGM_TEXT] : []),
         filmQuality.runtime,
         ...(nativeFilm(code) ? [
-            '【全編C++の続編】既存の解像度管理とAA方式を調べ、継承する。続編で新しいC++描画モジュールを使用する場合も、CPU画質基準V2、サブピクセル描画、深度処理、実コンパイルの要件を満たす。既存の先頭行やdefineVideoを再出力せず、今回の追加パートだけを出力する。'
+            '【全編C++の続編】既存の解像度管理とAA方式を調べ、継承する。続編で新しいC++描画モジュールを使用する場合も、CPU画質基準V3、サブピクセル描画、深度処理、実コンパイルの要件を満たす。既存の先頭行やdefineVideoを再出力せず、今回の追加パートだけを出力する。'
         ] : []),
         buildPartOutputText(n),
         FILE_OUTPUT_TEXT,
@@ -7542,7 +7601,7 @@ function buildRebuildPrompt(instruction, code, mode) {
         ...(wantsBgmText(instruction, code) ? [BGM_TEXT] : []),
         filmQuality.runtime,
         ...(nativeFilm(code) ? [
-            '【全編C++作品の全面再作成】全編C++方式を維持し、原則nativeScale:"host"による本体管理を採用する。旧作品の固定低解像度、二重縮小、画素数閾値による不連続な縮小を引き継がない。CPU画質基準V2に従ってサブピクセル精度の輪郭、細線、曲面、深度、時間方向の安定性を再設計し、C++を実際に再コンパイルして埋め込む。'
+            '【全編C++作品の全面再作成】全編C++方式を維持し、原則nativeScale:"host"による本体管理を採用する。旧作品の固定低解像度、二重縮小、画素数閾値による不連続な縮小を引き継がない。CPU画質基準V3に従ってサブピクセル精度の輪郭、細線、曲面、深度、時間方向の安定性を再設計し、C++を実際に再コンパイルして埋め込む。'
         ] : []),
         CREATE_OUTPUT_TEXT,
         FILE_OUTPUT_TEXT,
