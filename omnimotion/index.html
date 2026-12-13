@@ -1243,7 +1243,64 @@ body.ctrl-hidden{cursor:none}
   // 明示指定された俳優だけが使用する独立した高精細モデル。
   // 従来の俳優・共有ジオメトリ・アニメーションには干渉しない。
   // ============================================================
+  // C++ Portrait.cpp / wasm32. One synchronous instance per player.
+  let portraitCore;
+  function getPortraitCore(){
+    if(portraitCore!==undefined)return portraitCore;
+    try{
+      const bytes=Uint8Array.from(atob('AGFzbQEAAAABGgJgCH19fX19fX19AX9gCX19fX19fX19fQF9AwMCAAEFAwEAEgYJAX8BQYCAwAALBxYDBm1lbW9yeQIAA3JpZwAAA2tleQABCsoHAvIFBAF/BH0BfwZ9QYCAwIAAIQgCQCAAQwAAAABdDQAgBkMK16M7lCABQ6abRDuUkiEJIAVDpptEPJQgAEOmm8S7lJIhCiAEQ28SAzuUIQsgAEO8dBM9lCEMQQAhDSAAQ28Sg7yUIQ4DQCANQfiww4AAaiANQYiAwIAAaioCACIPQwAAAABDAACAPyANQYSAwIAAaioCACIAQ0a2872Si0MAAIDClEMAAIA/kiIFIAVDAACAP14bIAVDAAAAAF0bIgUgBZRDAABAQCAFIAWSk5RDAAAAAEMAAIA/IA1BgIDAgABqKgIAIgWLIhAgB5OLQwAA2MGUQwAAgD+SIhEgEUMAAIA/XhsgEUMAAAAAXRsiESARlEMAAEBAIBEgEZKTlEMAAAAAQwAAgD8gD0Omm0S7kkMAAKBBlCIRIBFDAACAP14bIBFDAAAAAF0bIhEgEZRDAABAQCARIBGSk5QiEpQiE5RDpptEO5QgA5RDAAAAAEMAAIA/Q57vpz0gAJNDAACYQZQiESARQwAAgD9eGyARQwAAAABdGyIRIBGUQwAAQEAgESARkpOUIBKUIhEgCpQgCSASQwAAgD8gEEMAAMhBlCIPIA9DAACAP14bIg8gD5RDAABAQCAPIA+Sk5RDAAAAAEMAAIA/IABDDi2yvZKLQwAAwMGUQwAAgD+SIg8gD0MAAIA/XhsgD0MAAAAAXRsiDyAPlEMAAEBAIA8gD5KTlJSUIhKUkpKSOAIAIA1B9LDDgABqIABDAAAAAEMAAIA/IABDKVwPvpKLQwAAQMKUQwAAgD+SIg8gD0MAAIA/XhsgD0MAAAAAXRsiDyAPlEMAAEBAIA8gD5KTlCATlENvEoM7lCAClCAOIAQgBUMAAIBBlJRDbxIDO5SSIBGUIAEgEkMK16M7lJSSkpI4AgBB8LDDgAAhCCANQfCww4AAaiAFIAUgEkMK16M9lCAGlCAMIBGUk5QgCyARlJKSOAIAIA1BDGoiDUHssANHDQALCyAIC9MBAQV9IAYgBJMiCSAFIAOTIgqVIQtDAAAAACEMQwAAAAAhDQJAIAEgA11FDQBDAAAAACENIAQgApMgAyABk5UiASALlEMAAAAAXw0AIAEgAZIgC5QgASALkpUhDQsCQCAHIAVeRQ0AQwAAAAAhDCALIAggBpMgByAFk5UiBZRDAAAAAF8NACALIAuSIAWUIAsgBZKVIQwLIAogACADkyAKlSIDlEMAAIA/IAOTIgWUIA0gBZQgDCADlJOUIAMgCSADlJRDAABAQCADIAOSk5QgBJKSCw=='),ch=>ch.charCodeAt(0));
+      portraitCore=new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+    }catch(e){
+      portraitCore=null;
+      reportError('C++の初期化に失敗。顔の立体変形を省き、標準補間で再生します。'+errText(e),true);
+    }
+    return portraitCore;
+  }
+
+  function performanceCurve(points){
+    if(!Array.isArray(points)||!points.length)throw Error('curve: 時刻と値の組が必要です');
+    const keys=points.map((p,i)=>{
+      if(!Array.isArray(p)||!Number.isFinite(p[0])||!Number.isFinite(p[1])||
+         (i&&p[0]<=points[i-1][0]))throw Error('curve: 時刻は昇順の数値で指定してください');
+      return [p[0],p[1]];
+    });
+    const core=getPortraitCore(),last=keys.length-1;
+    return function(t){
+      if(!Number.isFinite(t)||t<=keys[0][0])return keys[0][1];
+      if(t>=keys[last][0])return keys[last][1];
+      let i=0;
+      while(t>keys[i+1][0])i++;
+      const a=keys[Math.max(0,i-1)],b=keys[i],c=keys[i+1],d=keys[Math.min(last,i+2)];
+      if(!core||Math.fround(c[0])===Math.fround(b[0]))
+        return lerp(b[1],c[1],smooth((t-b[0])/(c[0]-b[0])));
+      return core.key(t,a[0],a[1],b[0],b[1],c[0],c[1],d[0],d[1]);
+    };
+  }
+
+  function makeFaceRig(geo,traits,F){
+    const core=getPortraitCore(),pos=geo.attributes.position;
+    if(!core)return null;
+    if(pos.count!==81*57)throw Error('portraitV3: 顔の頂点数がC++側と一致しません');
+    const rest=pos.array.slice(),memory=core.memory.buffer;
+    const input=new Float32Array(memory,core.rig(-1,0,0,0,0,0,0,0),rest.length);
+    const output=new Float32Array(memory,core.rig(0,0,0,0,0,0,0,0),rest.length);
+    const asym=clamp(+traits.asymmetry||0,-1,1),chin=clamp(+traits.chin||0,-1,1);
+    pos.setUsage(T.DynamicDrawUsage);
+    let previous=-1;
+    return function(open,smile,brow,blink){
+      const stamp=Math.round(open*64)+128*(Math.round((smile+1)*48)+128*(Math.round((brow+1)*48)+128*Math.round(blink*32)));
+      if(stamp===previous)return;
+      previous=stamp;
+      input.set(rest);
+      core.rig(open,smile,brow,blink,asym,chin,F.cheek,.032+.0048*F.spacing);
+      pos.array.set(output);
+      pos.needsUpdate=true;
+      geo.computeVertexNormals();
+    };
+  }
+
   function portraitActor(id, o) {
+    const v3=o.model==='portraitV3';
     const g = group({parent:o.parent, position:o.position, rotation:[0,+o.rotationY||0,0], scale:o.scale ?? .93});
     const node = (parent,x,y,z) => group({parent,position:[x,y,z]});
     const hips = node(g,0,.97,0), torso = node(hips,0,0,0), head = node(torso,0,.64,0);
@@ -1374,16 +1431,65 @@ body.ctrl-hidden{cursor:none}
       };
     }
 
-    const F=custom?makeIdentity(custom):null;
+    const F=custom||v3?makeIdentity(custom||{}):null;
     if(F) face.scale.y=1+.075*F.length;
+    const traits=custom||{};
+    if(v3){
+      const body=o.body||{};
+      const ratio=x=>clamp(+x||1,.78,1.25);
+      const legs=ratio(body.legs),trunk=ratio(body.trunk);
+      hips.scale.y=legs;
+      torso.scale.y=trunk/legs;
+      head.scale.y=1/trunk;
+      hips.position.y=.97*legs;
+      for(const k of sides){
+        J['arm'+k].scale.y=ratio(body.arms)/trunk;
+        J['arm'+k].position.x*=ratio(body.shoulders);
+      }
+      chest.scale.x*=ratio(body.shoulders);
+    }
 
-    const tex = canvasTexture(512,256);
+    const tex = canvasTexture(v3?1024:512,v3?512:256);
     tex.encoding = T.LinearEncoding;
     tex.generateMipmaps = false;
     tex.minFilter = T.LinearFilter;
     const c = tex.image.getContext('2d');
     const iris = '#'+new T.Color(o.iris ?? 0x26170e).getHexString();
     const skinHex = '#'+skin.color.getHexString();
+    let skinLayer=null;
+    if(v3){
+      c.scale(2,2);
+      skinLayer=makeCanvas(1024,512);
+      const sc=skinLayer.getContext('2d');
+      sc.scale(2,2);
+      sc.fillStyle=skinHex;
+      sc.fillRect(0,0,512,256);
+      let seed=(F.phase*1e8)>>>0;
+      const rand=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296);
+      function wash(x,y,r,color){
+        const grad=sc.createRadialGradient(x,y,0,x,y,r);
+        grad.addColorStop(0,color);grad.addColorStop(1,'rgba(100,40,20,0)');
+        sc.fillStyle=grad;sc.fillRect(x-r,y-r,2*r,2*r);
+      }
+      for(const s of [-1,1]){
+        wash(256+s*34,120,24,'rgba(59,23,20,.22)');
+        wash(256+s*50,153,37,'rgba(181,63,43,.15)');
+        wash(256+s*10,164,10,'rgba(98,37,26,.19)');
+      }
+      wash(256,152,11,'rgba(255,213,165,.21)');
+      for(let i=0;i<17000;i++){
+        const x=rand()*512,y=rand()*256;
+        sc.fillStyle=i%2?'rgba(255,230,196,.09)':'rgba(62,28,18,.08)';
+        sc.fillRect(x,y,.55,.55);
+      }
+      const beard=clamp(+traits.stubble||0,0,1);
+      sc.fillStyle='rgba(38,28,26,.29)';
+      for(let i=0;i<3600*beard;i++){
+        const x=rand()*202-101,y=rand()*83+172;
+        if(y<215-Math.abs(x)*.47||Math.abs(x)<25&&y<210)continue;
+        sc.fillRect(256+x,y,.56,1.24);
+      }
+    }
 
     // [高さ, 左右半径, 前後半径, 前後中心]
     const rows = [
@@ -1473,8 +1579,9 @@ body.ctrl-hidden{cursor:none}
     geo.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
     geo.computeVertexNormals();
     const surface=mesh(geo,mat('skin',{
-      color:0xffffff,map:tex,roughness:.72
+      color:0xffffff,map:tex,roughness:v3?.58:.72
     }),{parent:face});
+    const deform=v3?makeFaceRig(geo,traits,F):null;
 
     for(const s of [-1,1]) oval(face,skin,s*.08,.103,-.005,.014,.03,.017);
 
@@ -1624,8 +1731,11 @@ body.ctrl-hidden{cursor:none}
       if(stamp===last) return;
       last=stamp;
 
-      c.fillStyle=skinHex;
-      c.fillRect(0,0,512,256);
+      if(skinLayer)c.drawImage(skinLayer,0,0,512,256);
+      else{
+        c.fillStyle=skinHex;
+        c.fillRect(0,0,512,256);
+      }
       c.save();
       c.translate(256,128);
 
@@ -1685,7 +1795,18 @@ body.ctrl-hidden{cursor:none}
         c.fillStyle='#ede6dc';
         c.fillRect(-20,-20,40,40);
         const ix=s*x*7, iy=-y*4-1;
-        dot(ix,iy,6.7,6.7,iris);
+        if(v3){
+          const ring=c.createRadialGradient(ix,iy,2,ix,iy,6.9);
+          ring.addColorStop(0,'#100c0b');
+          ring.addColorStop(.56,iris);
+          ring.addColorStop(1,'#171313');
+          dot(ix,iy,6.9,6.9,ring);
+          for(let j=0;j<26;j++){
+            const a=j*TAU/26;
+            dot(ix+5*Math.cos(a),iy+5*Math.sin(a),.28,.46,'rgba(255,209,140,.23)');
+          }
+          dot(ix+2.5*s,iy+2,.78,.57,'rgba(255,255,255,.68)');
+        }else dot(ix,iy,6.7,6.7,iris);
         dot(ix,iy,3.6,3.6,'#171318');
         dot(ix-2*s,iy-2,1.35,1.35,'#fff');
         c.restore();
@@ -1827,7 +1948,7 @@ body.ctrl-hidden{cursor:none}
 
     // 従来のアニメーション時計とは独立して再生時刻から算出する。
     a.updatePortrait=function(speaker){
-      const t=(curScene()?.start||0)+player.wall, q=t+seed;
+      const t=v3?globalTime():(curScene()?.start||0)+player.wall, q=t+seed;
       const line=curLine();
       const speaking=player.playing
         ? speaker===a.cast&&!!speaker
@@ -1837,8 +1958,9 @@ body.ctrl-hidden{cursor:none}
 
       // 呼吸・歩行時の上下動・肩の回旋
       const breath=Math.sin(t*1.59+seed)*.009;
-      chest.scale.set(build*(1+breath*.4),1+breath*.5,.66*(1+breath));
-      hips.position.y=.97-.035*stride*Math.cos(phase)**2;
+      const shoulder=v3?clamp(+(o.body||{}).shoulders||1,.78,1.25):1;
+      chest.scale.set(build*shoulder*(1+breath*.4),1+breath*.5,.66*(1+breath));
+      hips.position.y=(.97-.035*stride*Math.cos(phase)**2)*(v3?hips.scale.y:1);
       const swing=stride*Math.cos(phase);
 
       head.rotation.order='YXZ';
@@ -1884,6 +2006,13 @@ body.ctrl-hidden{cursor:none}
 
       // 発話に連動した近似的な口形。音素解析には依存しない。
       const open=Math.max(jaw,talk*(.12+.71*Math.abs(Math.sin(q*15)*Math.cos(q*5.4))));
+      if(deform)deform(open,smile,brow,blink);
+      if(v3){
+        head.rotation.z+=.012*Math.sin(q*1.75)+.022*smile;
+        torso.rotation.x+=.009*Math.sin(q*1.6);
+        ex+=.055*Math.tanh(6*Math.sin(q*2.13));
+        ey+=.026*Math.sin(q*3.3);
+      }
       paint(
         blink,
         open,
@@ -1900,7 +2029,7 @@ body.ctrl-hidden{cursor:none}
 
   function actor(castId, o) {
     o = o || {};
-    if (o.model === 'portraitV2') return portraitActor(castId, o);
+    if (o.model === 'portraitV2'||o.model === 'portraitV3') return portraitActor(castId, o);
     const G = getActorGeo();
     const skinM = mat('skin', { color: o.skin != null ? o.skin : 0xf1c7a5 });
     const topM = mat('fabric', { color: o.top != null ? o.top : 0x3d5a80 });
@@ -3150,6 +3279,18 @@ body.ctrl-hidden{cursor:none}
   function composite(dt) {
     const s = curScene();
     const W = RES.w, H = RES.h;
+    paintPicture(s,W,H);
+    og.globalAlpha = 1; og.globalCompositeOperation = 'source-over';
+    const tr = player.trans;
+    if (tr && tr.t < tr.dur) drawTransition(clamp(tr.t / tr.dur, 0, 1), tr);
+    else { player.trans = null; og.drawImage(pic, 0, 0); }
+    if (s) {
+      drawTitleCard(s);
+      drawLetterbox(s, dt);
+      drawSubtitle(s);
+    }
+  }
+  function paintPicture(s,W,H) {
     picG.globalAlpha = 1; picG.globalCompositeOperation = 'source-over';
     picG.drawImage(renderer.domElement, 0, 0, W, H);
     if (s) {
@@ -3166,15 +3307,106 @@ body.ctrl-hidden{cursor:none}
       }
       applyGrade(picG, s);
     }
-    og.globalAlpha = 1; og.globalCompositeOperation = 'source-over';
-    const tr = player.trans;
-    if (tr && tr.t < tr.dur) drawTransition(clamp(tr.t / tr.dur, 0, 1), tr);
-    else { player.trans = null; og.drawImage(pic, 0, 0); }
-    if (s) {
-      drawTitleCard(s);
-      drawLetterbox(s, dt);
-      drawSubtitle(s);
+  }
+
+  // scene.cpp: scene graph, render passes, transitions and matte animation.
+  let cppFrame=null;
+  function makeCppFrame(){
+    const bytes=Uint8Array.from(atob('AGFzbQEAAAABFwNgBH99fX0AYAABf2AIf399f399fX0AAgwBA2VudgRkcmF3AAADAwIBAgUDAQABBggBfwFBgIAECwcaAwZtZW1vcnkCAARwb29sAAEGcmVuZGVyAAIKvAcCCABBgICEgAALsAcEC38BfQF/An0CQCAAQQFIDQBBgICEgABBBGohCEEAIQkDQEGAgISAACAJQYQBbCIKaiILQcQAaiEMIAtBBGohDUGAgISAACAKKgKAgISAAPwAIg5BhAFsakHEAGohD0EAIRBBACERA0AgEUECdCESAkACQCAOQQBODQAgDSASaioCACETDAELIAggEkFwcWohFCAPIBBBA3FBAnRqIQpDAAAAACETQQAhCwNAIAoqAgAgFCALaioCAJQgE5IhEyAKQRBqIQogC0EEaiILQRBHDQALCyAMIBJqIBM4AgAgEEEBaiEQIBFBAWoiEUEQRw0ACyAIQYQBaiEIIAlBAWoiCSAARw0ACwtBAEMAAAAAQwAAAABDAACAPxCAgICAAEEBQwAAAABDAAAAAEMAAIA/EICAgIAAQwAAgD8gAkMAAIA/IAKTIhUgAkMAAAA/XSIKGyITIBMgE0MAAIBAlJSUIhaTIBYgAkMAAAA/YBshFgJAAkACQAJAAkACQAJAAkACQAJAIAFBf2oOCQAAAQIDBAUGBwgLQQJBAyAKG0MAAAAAQwAAAABDAACAPxCAgICAAEEEQwAAAABDAAAAACATIBOSEICAgIAADAgLQQNDAAAAAEMAAAAAQwAAgD8QgICAgABBAkMAAAAAQwAAAABDAACAPyACIAKUQwAAQEAgAiACkpOUkxCAgICAAAwHC0ECQQMgAkOPwnU9XRtDAAAAAEMAAAAAQwAAgD8QgICAgABBBEMAAAAAQwAAAAAgFSAVlBCAgICAAAwGC0EDQwAAAABDAAAAAEMAAIA/EICAgIAAQQUgA7IgBLIgFhCAgICAAAwFC0ECIBYgA7IiE5QgFiAEsiIClEMAAIA/EICAgIAAQQMgFkMAAIC/kiIWIBOUIBYgApRDAACAPxCAgICAAAwEC0EDQwAAAABDAAAAAEMAAIA/EICAgIAAQQIgFkOamRk/lEMAAIA/kkMAAIA/QwAAgD8gFpMQgICAgAAMAwtBA0MAAAAAQwAAAABDAACAPxCAgICAAEEGQwAAAABDAAAAACAWEICAgIAADAILQQNDAAAAAEMAAAAAQwAAgD8QgICAgABBB0MAAAAAQwAAAAAgFRCAgICAAAwBC0EDQwAAAABDAAAAAEMAAIA/EICAgIAAC0EIQwAAAABDAAAAACAFIAUgBpMgB5RDAABAQJQgBpIgBSAHQ6uqqj5dGyAFIAdDAAAAAF4bIhMgEyAFk4tDAAAAP10bEICAgIAACw=='),c=>c.charCodeAt(0));
+    const fx=['cut','fade','whiteout','dissolve','flash','wipe','slide','zoom','iris','glitch'];
+    const W=RES.w,H=RES.h,objects=[];
+    const core=new WebAssembly.Instance(new WebAssembly.Module(bytes),{env:{draw}}).exports;
+    const base=core.pool(),stride=33;
+    let buf=null,count=0,s=null,tr=null;
+    function collect(o,parent){
+      const i=count++,offset=i*stride;
+      if(!buf||offset+stride>buf.length){
+        core.memory.grow(Math.max(2,Math.ceil(i*stride*4/65536)));
+        buf=new Float32Array(core.memory.buffer,base);
+      }
+      objects[i]=o;
+      if(o.matrixAutoUpdate)o.updateMatrix();
+      buf[offset]=parent;
+      buf.set(o.matrix.elements,offset+1);
+      for(let j=0;j<o.children.length;j++)collect(o.children[j],i);
     }
+    function draw(op,x,y,v){
+      if(op===0){
+        for(let i=0;i<count;i++){
+          const o=objects[i];
+          o.matrixWorld.fromArray(buf,i*stride+17);
+          o.matrixWorldNeedsUpdate=false;
+          if(o.isCamera)o.matrixWorldInverse.copy(o.matrixWorld).invert();
+          if(o.isSkinnedMesh){
+            if(o.bindMode==='attached')o.bindMatrixInverse.copy(o.matrixWorld).invert();
+            else if(o.bindMode==='detached')o.bindMatrixInverse.copy(o.bindMatrix).invert();
+          }
+        }
+        const auto=scene3.autoUpdate;
+        scene3.autoUpdate=false;
+        try{renderer.render(scene3,camera);}
+        finally{scene3.autoUpdate=auto;}
+        return;
+      }
+      if(op===1){
+        paintPicture(s,W,H);
+        og.globalAlpha=1;og.globalCompositeOperation='source-over';
+        return;
+      }
+      if(op===8){
+        if(!tr)player.trans=null;
+        drawTitleCard(s);
+        player.lb=v;
+        if(v>=.5){
+          og.fillStyle='#000';
+          og.fillRect(0,0,W,v);og.fillRect(0,H-v,W,v);
+        }
+        drawSubtitle(s);
+        return;
+      }
+      og.save();
+      try{
+        if(op===2||op===3){
+          og.globalAlpha=clamp(v,0,1);
+          const img=op===2?snap:pic;
+          if(op===2&&tr&&tr.type==='zoom')
+            og.drawImage(img,W*(1-x)/2,H*(1-x)/2,W*x,H*x);
+          else og.drawImage(img,x*W,y*H);
+        }else if(op===4){
+          og.globalAlpha=clamp(v,0,1);
+          og.fillStyle=tr.color||(tr.type==='fade'?'#000':'#fff');
+          og.fillRect(0,0,W,H);
+        }else if(op===5){
+          og.beginPath();
+          og.rect(x>0?W*v:0,y>0?H*v:0,x?W*(1-v):W,y?H*(1-v):H);
+          og.clip();og.drawImage(snap,0,0);
+        }else if(op===6){
+          og.beginPath();og.rect(0,0,W,H);
+          og.arc(W/2,H/2,Math.max(.1,v*Math.hypot(W,H)/2),0,TAU,true);
+          og.clip('evenodd');og.drawImage(snap,0,0);
+        }else if(op===7){
+          og.globalAlpha=v;
+          for(let j=0;j<16;j++){
+            const z=j*17.13+Math.floor(tr.t*30)*3.17;
+            const top=(.5+.5*Math.sin(z))*H,h=2+(.5+.5*Math.cos(z))*H*.08;
+            og.drawImage(snap,0,top,W,h,Math.sin(7*z)*W*.09*v,top,W,h);
+          }
+        }
+      }finally{og.restore();}
+    }
+    return function(dt){
+      s=curScene();
+      count=0;
+      collect(scene3,-1);
+      objects.length=count;
+      tr=player.trans;
+      if(tr&&tr.t>=tr.dur)tr=null;
+      const direction=tr?tr.dir:'left';
+      const dy=direction==='up'?-1:direction==='down'?1:0;
+      const dx=dy?0:direction==='right'?1:-1;
+      const bar=(s.def.letterbox??VIDEO.letterbox)?(H>W?H*.09:Math.max(0,(H-W/2.39)/2)):0;
+      core.render(count,tr?fx.indexOf(tr.type):0,tr?clamp(tr.t/tr.dur,0,1):0,dx,dy,bar,player.lb,dt);
+    };
   }
 
   // ============================================================
@@ -3313,7 +3545,7 @@ body.ctrl-hidden{cursor:none}
       mat: mat, mesh: mesh, group: group, lathe: lathe, tube: tube, extrude: extrude, instances: instances,
       particles: particles, canvasTexture: canvasTexture, label: label, sky: sky, ground: ground,
       fog: setFog, setBackground: setBackground, showOnly: showOnly, shadowArea: shadowArea,
-      actor: actor, drawText: drawText, sound: soundApi(),
+      actor: actor, curve: performanceCurve, drawText: drawText, sound: soundApi(),
       clamp: clamp, lerp: lerp, smooth: smooth, ease: ease, range: range
     };
   }
@@ -3371,8 +3603,11 @@ body.ctrl-hidden{cursor:none}
     }
     actorsTick(pdt);
     soundTick();
-    renderer.render(scene3, camera);
-    composite(pdt);
+    if(cppFrame)cppFrame(pdt);
+    else{
+      renderer.render(scene3, camera);
+      composite(pdt);
+    }
     if (thumbPending) captureThumb();
     updateUiClock();
     if (firstFrame) {
@@ -3429,6 +3664,10 @@ body.ctrl-hidden{cursor:none}
     setupCanvases();
     setupRenderer();
     setupScene();
+    if(window.__OMNI_CPP_FRAME__===true){
+      try{cppFrame=makeCppFrame();}
+      catch(e){throw new Error('新作のC++描画エンジンを起動できません: '+errText(e));}
+    }
     dotTexture = makeDotTexture();
     ctx = buildCtx();
     speech.enabled = speech.supported && VIDEO.narration !== false;
@@ -3933,6 +4172,48 @@ defineVideo({
 });
 </script>
 
+<script type="text/plain" id="sim-sample-letter">
+// OMNIMOTION_VIDEO_V1
+defineVideo({
+  title:"夜明けの返事",summary:"夜勤明け、電話の向こうから届いた知らせ。",aspect:"9:16",
+  background:0x10172a,exposure:1.08,sounds:true,narration:true,
+  cast:{kei:{name:"圭",voice:"male"}},
+  setup(c){
+    const d=c.data,T=c.THREE;
+    c.lights.key.color.set(0xffdfbd);
+    c.lights.key.intensity=1.32;
+    c.lights.hemi.intensity=.62;
+    c.lights.rim.color.set(0x83bfff);
+    c.lights.rim.intensity=1.65;
+    c.lights.key.castShadow=false;
+    d.kei=c.actor("kei",{model:"portraitV3",scale:1,top:0x1f364a,hairStyle:"side",
+      body:{shoulders:1.04},identity:{seed:"dawn",shape:"square",age:.46,chin:.33,
+      cheek:.12,asymmetry:-.24,stubble:.48,eyes:.24,part:-.6}});
+    d.emotion=c.curve([[0,-.35],[2,-.29],[3,.06],[5,.56],[7,.37],[9,.52]]);
+    d.turn=c.curve([[0,-.35],[2,-.31],[3.6,.1],[6,.14],[9,.05]]);
+    const glow=c.canvasTexture(64,64,g=>{
+      const r=g.createRadialGradient(32,32,0,32,32,32);
+      r.addColorStop(0,"#fff");r.addColorStop(.7,"#ffffff88");r.addColorStop(1,"#ffffff00");
+      g.fillStyle=r;g.fillRect(0,0,64,64);
+    });
+    for(let i=0;i<34;i++){
+      const light=new T.Sprite(new T.SpriteMaterial({map:glow,color:i%3?0xffaf60:0x8fcfff,transparent:true,opacity:.55,depthWrite:false}));
+      light.position.set(Math.sin(17*i)*1.55,1.38+.51*Math.sin(i*4),-1.5);
+      light.scale.setScalar(.05+.022*(i%5));c.root.add(light);
+    }
+  },
+  scenes:[{id:"dawn",title:"知らせ",duration:9,ambience:{name:"wind",volume:.1},
+    camera:{from:{position:[.32,1.73,1.16],target:[0,1.62,0],fov:34},
+            to:{position:[-.08,1.74,.68],target:[0,1.71,0],fov:31}},
+    lines:[{who:"kei",text:"……そうか。",at:3.1},{who:"kei",text:"おめでとう。",at:5.6}],
+    update(c,t){
+      const d=c.data,s=d.emotion(t);
+      d.kei.pose({head:[.11-.24*s,d.turn(t),.025]}).gaze(.13,s*.3)
+        .expression({smile:s,brow:.12+s*.2,wide:-.28*s});
+    }
+  }]
+});
+</script>
 <!-- SAMPLE_CHUNKS_END -->
 
 <script>
@@ -3944,6 +4225,14 @@ const THREE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.mi
 // BGM（abcjs）。動画コードに bgm: があるときだけ読み込む（既存の動画には影響しない）。
 const ABCJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/abcjs/6.2.3/abcjs-basic-min.js';
 const MODEL_MARKER = 'OMNIMOTION_VIDEO_V1';
+const CPP_FRAME_LINE='// OMNIMOTION_CPP_SCENE_V1';
+function usesCppFrame(code){
+    return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_CPP_SCENE_V1[ \t]*(?:\r?\n|$)/.test(code);
+}
+function withCppFrame(code){
+    if(usesCppFrame(code))return code;
+    return code.replace(/^(\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n)/,line=>line+CPP_FRAME_LINE+'\n');
+}
 const PATCH_MARKERS = Object.freeze({
     start: '<<<OMNIMOTION_PATCH_V1>>>',
     search: '<<<SEARCH>>>',
@@ -3966,7 +4255,7 @@ const INSTRUCTION_EXAMPLES = Object.freeze({
         { label: '🎥 カメラワーク強化', text: 'カメラワークをもっと映画的にして。ショットの大きさと角度に変化をつけ、動きに加減速をつけて' },
         { label: '🎞 場面転換を演出', text: '場面転換を内容に合わせて使い分け、つながりが自然で印象に残るようにして' },
         { label: '🗣 会話を自然に', text: 'セリフをもっと自然な話し言葉にして、間や相づち、感情の変化を加えて' },
-        { label: '🎭 人物を高精細化', text: '主要人物をportraitV2またはそれ以上に精密な独自3D造形へ移行してください。年齢・体格・顔立ち・髪・衣装・指先・小道具を作り込み、表情、視線、まばたき、呼吸、重心移動、歩行、会話中の身振り、聞き手の反応を自然にしてください。表情は連続的に変化させ、動作の予備動作と余韻を表現してください。既存人物の個性・話者ID・声・脚本・シーン構成を維持し、人物の寸法変更に必要なカメラと装飾の位置だけ調整してください。スマホ性能予算を守り、シーク時にも同じ演技が再現されるようにしてください。' },
+        { label: '🎭 人物を高精細化', text: '主要人物をportraitV3へ移行。identityとbodyで顔立ち・年齢・髪・体格を作り分け、衣装、小道具、指先を作り込む。ctx.curveで視線、表情、重心、身振り、聞き手の反応に時間差と余韻をつける。歩幅と移動、顔の高さとカメラを合わせる。既存の個性、話者ID、声、脚本、シーン構成とスマホ性能予算を守り、シークで演技を再現する。' },
         { label: '💇 顔・髪型を個性化', text: '主要人物の顔と髪型を個人別に作り込んでください。portraitV2のidentityを活用し、人物ごとに骨格、顎、頬、目の大きさと間隔、眉、鼻、口、年齢感、髪型、毛流れ、分け目、ボリュームを変えてください。全員が同じ顔に見えないことを重視し、正面・斜め・横顔・後頭部でも自然な形状にしてください。同じ人物は全編で同じseedと設定を維持してください。必要なら独自の曲面造形も使ってください。脚本・音声・シーン構成・既存の演技と人物の基本的な設定は維持してください。' },
         { label: '⏱ テンポ改善', text: '冗長な部分を削り、見せ場に時間を使ってテンポよくして' },
         { label: '📱 軽量化', text: '見た目の品質を保ったまま、スマホでよりなめらかに再生できるよう軽量化して' },
@@ -4078,7 +4367,10 @@ const RUNTIME_SPEC_TEXT = [
     '■ 人物・俳優（ctx.actor）',
     '・ctx.actor(castId, { model, position, rotationY, scale, skin, hair, hairStyle: "short"|"long"|"bob"|"none", top, bottom, shoes, skirt, gesture, parent }) → 人物。正面は+z方向、position は足元。castId を cast の話者IDと一致させる。',
     '・model を省略すると従来モデル。既存作品の人物描写を維持するため、修正依頼で人物の変更を明示されていない場合は model を変更しない。',
-    '・新規作品の主要人物には原則 model:"portraitV2" を明示する。立体的な顔、鼻梁、頬、顎、眼窩、虹彩、眉、唇、指、手首、足首と表情・視線・歩行制御を持つ。',
+    '・新規作品の主要人物は model:"portraitV3" を標準とする。以下のportraitV2の操作・identity・髪型を継承する。既存人物は変更依頼がある場合だけ移行する。',
+    '・V3例 ctx.actor("kei",{model:"portraitV3",hairStyle:"side",body:{legs:1.02,trunk:1,arms:1,shoulders:1.04},identity:{seed:"k",shape:"long",chin:.3,asymmetry:-.25,cheek:.3,stubble:.2}})。bodyは各倍率0.78〜1.25。肩幅はbuildと併用し過ぎない。chin=顎の突出、asymmetry=左右差は-1〜1、stubble=ひげの濃さは0〜1。',
+    '・V3の目の高さは概算で(.97×legs+.64×trunk+.12)×scale、1歩行周期の移動距離は.90×legs×amount×scale。画角を実際の人物に合わせる。頂点変形は自動。独自衣装・髪・小物は関節の子に追加できる。',
+    '・ctx.curve([[0,0],[1,.65],[2,1]]) は時刻から値を返すC++補間関数。setupで作成しctx.dataに保存。時刻は厳密な昇順。updateでは関数に秒数を渡し表情・姿勢・カメラを演出する。出力は従来どおりJavaScriptのみ。',
     '・共通API: .group / .pose({ head, torso, armL, armR, elbowL, elbowR, legL, legR, kneeL, kneeR }) 各 [x,y,z] ラジアン / .resetPose() / .walk(位相, 振れ幅) / .lookAt([x,y,z])。腕・脚の x は負で前へ振る。armL の z は正・armR の z は負で外へ開く。',
     '■ portraitV2 専用仕様（従来モデルには使用禁止）',
     '・生成例: const a=ctx.actor("ken",{model:"portraitV2",position:[0,0,0],rotationY:0,scale:0.93,build:1.05,faceWidth:0.96,skin:0xe3ad87,hair:0x251c1a,hairStyle:"short",iris:0x302017,top:0x303f52,bottom:0x242631});',
@@ -4095,7 +4387,7 @@ const RUNTIME_SPEC_TEXT = [
     '・発話中の口・まばたき・呼吸・小さなうなずきは自動。音声の音素解析は行わず発話状態による近似。gesture:false で自動の腕・手首動作を止め、手作業や小道具を持つ演技に使う。',
     '・a.joints.wristL / wristR は手首、ankleL / ankleR は足首、a.head は頭、a.joints.torso は胴、a.surface は顔のMesh。眼鏡、帽子、襟、胸ポケット、ネクタイ、持ち物などを物語に応じてこれらの子として追加できる。顔の材質とmapは表情制御で使用するため上書きしない。',
     '■ Portrait Identity（portraitV2の個人別造形）',
-    '・新規作品の主要人物には model:"portraitV2" と identity オブジェクトを指定する。identity を省略すると以前のportraitV2の顔・髪型をそのまま再現する。',
+    '・新規作品の主要人物には model:"portraitV3" と identity を指定する。既存portraitV2のidentity省略時は旧造形を保つ。V2の仕様と例はV3にも適用できる。',
     '・生成例: const a=ctx.actor("tanaka",{model:"portraitV2",scale:0.94,build:1.08,faceWidth:1.03,hairStyle:"side",hair:0x251e1b,skin:0xdeb18d,iris:0x302018,identity:{seed:"tanaka42",shape:"square",age:0.42,jawWidth:0.72,cheek:0.18,eyes:-0.3,spacing:-0.22,slant:0.12,browWeight:0.65,nose:0.4,mouth:0.15,lips:-0.25,part:-0.65,volume:-0.1,fringe:-0.2}});',
     '・identity:{} だけでもcastIdを種に、人物ごとに異なる顔を決定論的に生成する。seed を文字列または数値で指定するとcastIdから独立した容姿になる。同一人物には全編を通して同じseedと造形設定を使用する。',
     '・identity.shape は "oval" 卵型、"round" 丸顔、"square" 角顔、"heart" 逆三角形、"long" 面長、"diamond" 頬骨の張った顔。省略時は自動生成。',
@@ -4126,7 +4418,7 @@ const QUALITY_TEXT = [
     '・カメラワーク: ドリーイン、クレーン、周回、パン、ティルト、プッシュイン、手持ち風の揺れ（shake）を、感情と情報の流れに合わせて使い分ける。動きは ease で加減速させ、target は必ず被写体に向ける。',
     '・場面転換: 時間経過は dissolve/fade、場所の切り替えは wipe/slide、驚き・衝撃は flash/whiteout/glitch、視点の集中は iris/zoom、会話の流れは cut。全シーンを同じ転換にしない。',
     '・美術: ctx.sky・ctx.fog・照明（ctx.lights・PointLight・SpotLight）で時間帯と空気感を作る。被写体は lathe・tube・extrude・instances でディテールを作り込み、箱の寄せ集めで済ませない。材質を描き分ける。',
-    '・人物造形: 新規作品の主要人物には portraitV2 と identity を使用する。制作前に各人物の身長、体格、顔型、顎、頬骨、目の大きさと間隔、眉、鼻、唇、髪型、分け目、肌、虹彩、衣装、小道具を設計する。登場人物の年齢・職業・時代・生活状況が外見から伝わるようにする。',
+    '・人物造形: 新作の主役はportraitV3とidentityを使う。固有の骨格、体格、目鼻、肌、髪型、衣装、小道具で年代や生活を描く。独自造形も可。目線、体重移動、表情、指先、フォーカス対象を時間差で動かし、ctx.curveで演技の間を取る。顔には柔らかな主光と弱い反射光、髪には輪郭光を置く。スマホでは高精細人物はまず2人までを目安にする。',
     '・キャラクターの識別性: 主要人物を並べたとき、服装や髪色を隠しても顔だけで識別できる程度に造形を変える。全員の顔を同じ美的基準へ寄せず、輪郭、比率、目鼻立ち、加齢の個人差を表現する。',
     '・髪の自然さ: 作品の年代や人物の職業に合ったhairStyleを選択し、part、volume、fringeを人物ごとに調整する。全員を同じ短髪や同じ生え際にしない。髪の毛を多数の球や単純な箱で追加せず、必要なら頭部に沿った曲面と先細りの毛束で造形する。',
     '・造形の拡張性: AIがさらに自然な顔や髪型を実装できる場合は、人物固有のBufferGeometry、UV、頂点カラー、CanvasTexture、曲面状の毛束などを活用してよい。首を回した際の頭髪の追従、耳・額・眉との干渉、横顔と後頭部のシルエットも確認する。',
@@ -4270,7 +4562,7 @@ function wantsBgmText(instruction, code) {
 const PRESERVE_TEXT = [
     '[既存の構成の維持]',
     '・cast の話者ID・声の割り当て（voice・pitch・rate・lang）と、ctx.actor との結びつきは、指示がない限り変えない。新しいセリフも既存の話者の設定を使う。',
-    '・既存の俳優のmodel指定、独自造形、体格、衣装、装飾、演技方法は維持する。人物の高精細化やモデル変更を明示して依頼された場合だけ、対象人物をportraitV2または独自の高精細造形へ移行する。',
+    '・既存の俳優のmodel指定、独自造形、体格、衣装、装飾、演技方法を維持する。高精細化やモデル変更を明示した人物だけportraitV3または独自造形へ移行する。',
     '・続きのパートで既存人物を再登場させる場合は、その俳優をctx.dataから再利用し、元の人物モデルに存在するAPIだけを呼び出す。',
     '・シーンの id と順序、カメラの設計意図は、指示がない限り保つ。'
 ].join('\n');
@@ -4311,6 +4603,7 @@ function buildPartOutputText(n) {
 function getAudienceTexts(code) {
     const source = String(code || '');
     const texts = [];
+    if(usesCppFrame(source))texts.push('全編C++描画の作品。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
     if (/\bcast\s*:/.test(source)) texts.push(PRESERVE_TEXT);
     if (/\bextendVideo\s*\(/.test(source)) texts.push(PART_SPEC_TEXT);
     if (/\bbgm\s*:/.test(source)) texts.push(BGM_TEXT);
@@ -4368,6 +4661,7 @@ const appState = {
     pendingLoadIssue: '',
     truncatedModel: '',
     nextReflectIsNew: false,
+    pendingCppCreation: false,
     nextNewInstruction: '',
     lastCopiedPrompt: '',
     pendingRecord: false,
@@ -4499,6 +4793,7 @@ function resetWorkspace() {
     appState.modelInfo = null;
     appState.truncatedModel = '';
     appState.nextReflectIsNew = false;
+    appState.pendingCppCreation = false;
     appState.nextNewInstruction = '';
     setAwaitingReflect(false);
     syncRestoreInstructionButton();
@@ -4537,10 +4832,11 @@ function buildRuntimeDocument(code, opts = {}) {
     }
     const safeCode = String(code || '').replace(/<\/script/gi, '<\\/script');
     const modelLines = safeCode.split('\n').length;
+    const cppFrameFlag=usesCppFrame(code)?'true':'false';
     let prefix = head + boot
         + '<script src="' + THREE_URL + '"><\/script>\n'
         + (/\bbgm\s*:/.test(safeCode) ? '<script src="' + ABCJS_URL + '" data-optional="bgm"><\/script>\n' : '')
-        + '<script>window.__SIM_MODEL_LINE_OFFSET__=__OFFSET__;window.__SIM_MODEL_LINES__=' + modelLines + ';<\/script>\n'
+        + '<script>window.__OMNI_CPP_FRAME__='+cppFrameFlag+';window.__SIM_MODEL_LINE_OFFSET__=__OFFSET__;window.__SIM_MODEL_LINES__=' + modelLines + ';<\/script>\n'
         + '<script>\n';
     const offset = prefix.split('\n').length - 1;
     prefix = prefix.replace('__OFFSET__', String(offset));
@@ -5008,6 +5304,7 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
         length.split ? PART_SPEC_TEXT : '',
         length.split ? SPLIT_CREATE_TEXT : '',
         CREATE_OUTPUT_TEXT,
+        '・新作は先頭行の直後、2行目に必ず '+CPP_FRAME_LINE+' を単独で書く。全シーン共通のC++描画エンジンを使う。人物以外の建物、自然、機械、乗り物、動物、光源、粒子もctxとThree.jsのシーン内に作る。移動・変形・カメラの時間補間にはctx.curveを活用する。字幕や図解は標準APIを使う。独自の描画ループやWasmの添付は不要。',
         FILE_OUTPUT_TEXT
     ].filter(Boolean).join('\n\n');
 }
@@ -5465,6 +5762,7 @@ function copyNewModelPrompt() {
     copyText(prompt, '新しい動画の作成指示をコピーしました', () => {
         rememberCopiedPrompt(prompt);
         appState.nextReflectIsNew = true;
+        appState.pendingCppCreation = true;
         appState.nextNewInstruction = instruction;
         afterPromptCopied(instruction);
     });
@@ -5489,6 +5787,7 @@ function copyPrimaryPrompt() {
     const hasCode = Boolean(getCode().trim());
     const prompt = hasCode ? buildModifyPrompt(instruction, getCode(), appState.promptAttachMode) : buildCreatePrompt(instruction);
     copyText(prompt, hasCode ? '修正指示をコピーしました' : '作成指示をコピーしました', () => {
+        appState.pendingCppCreation = !hasCode;
         rememberCopiedPrompt(prompt);
         afterPromptCopied(instruction);
     });
@@ -5850,6 +6149,9 @@ function applyFullModel(code, raw) {
         if (!confirm(message)) return false;
     }
     const treatAsNew = decideTreatAsNewModel(current, code, treatAsNewRequested);
+    if(treatAsNew||(!current.trim()&&appState.pendingCppCreation)||
+       (current.trim()&&!treatAsNew&&usesCppFrame(current)))code=withCppFrame(code);
+    appState.pendingCppCreation=false;
     pushSnapshot(current);
     setCode(code);
     if (treatAsNew) startAsNewModel(treatAsNewRequested, newInstructionText);
@@ -7239,7 +7541,8 @@ function createNewModel() {
 
 // サンプル一覧（追加はここへ）。parts は埋め込みデータ（script要素）のIDで、番号順につなぐと1本の動画コードになる。
 const SAMPLE_MODELS = Object.freeze([
-    { id: 'comet', icon: '☄️', name: '彗星の夜', desc: '山の上の天文台で、博士と学生が76年ぶりの彗星を待つ短編（ナレーション＋男女の会話・シネスコ・効果音つき）', parts: ['sim-sample-comet'] }
+    { id: 'comet', icon: '☄️', name: '彗星の夜', desc: '山の上の天文台で、博士と学生が76年ぶりの彗星を待つ短編（ナレーション＋男女の会話・シネスコ・効果音つき）', parts: ['sim-sample-comet'] },
+    { id: 'letter', icon: '🎭', name: '夜明けの返事', desc: 'C++ Portrait V3・表情と視線の変化を追う9秒の縦型映像', parts: ['sim-sample-letter'] }
 ]);
 
 function getSampleCode(sample) {
