@@ -3332,6 +3332,7 @@ body.ctrl-hidden{cursor:none}
     }
     function draw(op,x,y,v){
       if(op===0){
+        if(filmCPU){filmCPU(s);return;}
         for(let i=0;i<count;i++){
           const o=objects[i];
           o.matrixWorld.fromArray(buf,i*stride+17);
@@ -3397,7 +3398,7 @@ body.ctrl-hidden{cursor:none}
     return function(dt){
       s=curScene();
       count=0;
-      collect(scene3,-1);
+      if(!filmCPU)collect(scene3,-1);
       objects.length=count;
       tr=player.trans;
       if(tr&&tr.t>=tr.dur)tr=null;
@@ -3526,6 +3527,14 @@ body.ctrl-hidden{cursor:none}
     const fps = perf.frames / perf.time;
     perf.frames = 0; perf.time = 0;
     if (!player.playing) return;
+    if(filmCPU){
+      if(fps<25&&renderScale>.5){
+        renderScale=Math.max(.5,renderScale-.125);
+        renderer.domElement.width=Math.round(RES.w*renderScale);
+        renderer.domElement.height=Math.round(RES.h*renderScale);
+      }
+      return;
+    }
     if (fps < 28 && renderScale > 0.6) { renderScale = Math.max(0.6, renderScale - 0.2); renderer.setSize(Math.round(RES.w * renderScale), Math.round(RES.h * renderScale), false); }
     else if (fps < 22 && !perf.shadowsOff) {
       perf.shadowsOff = true;
@@ -3581,6 +3590,51 @@ body.ctrl-hidden{cursor:none}
   }
   let firstFrame = true;
   let globalUpdateBroken = false;
+  let filmCPU=null,filmFailed=false;
+  function setupFilmCPU(){
+    renderScale=Math.min(1,1280/Math.max(RES.w,RES.h),Math.sqrt(921600/(RES.w*RES.h)));
+    const cv=makeCanvas(Math.floor(RES.w*renderScale),Math.floor(RES.h*renderScale)),g=cv.getContext('2d',{alpha:false});
+    if(!g)throw Error('C++映像用Canvasの初期化に失敗');
+    renderer={domElement:cv,info:{render:{triangles:0}}};
+    root={traverse(){}};
+    clock={last:performance.now(),getDelta(){
+      const n=performance.now(),d=(n-this.last)/1000;this.last=n;return d;
+    }};
+    const modules=new Map();
+    let previous=null,image=null,lastTime=-1,lastSpeaker=-2,source='';
+    function load(base64){
+      if(typeof base64!=='string'||!base64)throw Error('cppにコンパイル済みWasmがありません');
+      if(!modules.has(base64)){
+        const bytes=Uint8Array.from(atob(base64),c=>c.charCodeAt(0));
+        const module=new WebAssembly.Module(bytes);
+        if(WebAssembly.Module.imports(module).length)throw Error('外部importのあるWasmは使えません');
+        modules.set(base64,module);
+      }
+      return modules.get(base64);
+    }
+    let instance=null;
+    filmCPU=function(s){
+      const key=s.def.cpp??VIDEO.cpp;
+      if(key!==source||!instance){
+        instance=new WebAssembly.Instance(load(key)).exports;
+        if(!(instance.memory instanceof WebAssembly.Memory)||typeof instance.frame!=='function')
+          throw Error('Wasmにmemoryまたはframeがありません');
+        source=key;image=null;
+      }
+      const w=cv.width,h=cv.height,t=globalTime(),who=ctx.state.speaker;
+      const speaker=who?Object.keys(VIDEO.cast||{}).indexOf(who)+1:0;
+      if(previous===s&&lastTime===t&&lastSpeaker===speaker&&image&&image.width===w&&image.height===h)return;
+      if(w>1280||h>1280||w*h>921600)throw Error('C++描画サイズ超過');
+      const ptr=instance.frame(w,h,t,player.sceneT,player.idx,speaker);
+      const mem=instance.memory.buffer,len=w*h*4;
+      if(!Number.isInteger(ptr)||ptr<=0||ptr+len>mem.byteLength)throw Error('frameの画素領域が不正です');
+      if(!image||image.data.buffer!==mem||image.data.byteOffset!==ptr||image.width!==w||image.height!==h)
+        image=new ImageData(new Uint8ClampedArray(mem,ptr,len),w,h);
+      g.putImageData(image,0,0);
+      previous=s;lastTime=t;lastSpeaker=speaker;
+    };
+    cppFrame=makeCppFrame();
+  }
   function loop() {
     requestAnimationFrame(loop);
     const raw = clock.getDelta();
@@ -3591,7 +3645,7 @@ body.ctrl-hidden{cursor:none}
     updateLineState();
     updateCtxState();
     const s = curScene();
-    if (s) applyCamera(s);
+    if (s&&!filmCPU) applyCamera(s);
     if (typeof VIDEO.update === 'function' && !globalUpdateBroken) {
       try { VIDEO.update(ctx, globalTime(), pdt); } catch (e) { globalUpdateBroken = true; reportError('update() エラー: ' + errText(e)); }
     }
@@ -3603,8 +3657,17 @@ body.ctrl-hidden{cursor:none}
     }
     actorsTick(pdt);
     soundTick();
-    if(cppFrame)cppFrame(pdt);
-    else{
+    if(cppFrame){
+      if(filmFailed)return;
+      try{cppFrame(pdt);}
+      catch(e){
+        filmFailed=true;
+        setPlaying(false);
+        if(rec.recorder)stopRecording();
+        fatal('C++描画エラー（'+player.idx+'）: '+errText(e));
+        return;
+      }
+    }else{
       renderer.render(scene3, camera);
       composite(pdt);
     }
@@ -3658,18 +3721,24 @@ body.ctrl-hidden{cursor:none}
     }
   }
   function init() {
-    T = window.THREE; V3 = T.Vector3;
-    camA.p = new V3(); camA.t = new V3(); camB.p = new V3(); camB.t = new V3();
-    clock = new T.Clock();
     setupCanvases();
-    setupRenderer();
-    setupScene();
-    if(window.__OMNI_CPP_FRAME__===true){
-      try{cppFrame=makeCppFrame();}
-      catch(e){throw new Error('新作のC++描画エンジンを起動できません: '+errText(e));}
+    if(window.__OMNI_NATIVE__===true){
+      setupFilmCPU();
+      ctx={state:{},data:{},TAU:TAU,drawText:drawText,sound:soundApi(),
+        clamp:clamp,lerp:lerp,smooth:smooth,ease:ease,range:range,curve:performanceCurve};
+    }else{
+      T = window.THREE; V3 = T.Vector3;
+      camA.p = new V3(); camA.t = new V3(); camB.p = new V3(); camB.t = new V3();
+      clock = new T.Clock();
+      setupRenderer();
+      setupScene();
+      if(window.__OMNI_CPP_FRAME__===true){
+        try{cppFrame=makeCppFrame();}
+        catch(e){throw new Error('新作のC++描画エンジンを起動できません: '+errText(e));}
+      }
+      dotTexture = makeDotTexture();
+      ctx = buildCtx();
     }
-    dotTexture = makeDotTexture();
-    ctx = buildCtx();
     speech.enabled = speech.supported && VIDEO.narration !== false;
     if (speech.supported) {
       loadVoices();
@@ -3833,7 +3902,7 @@ body.ctrl-hidden{cursor:none}
       post('runtime_ready', { landing: true });
       return;
     }
-    if (typeof window.THREE === 'undefined') { fatal('3D表示部品（Three.js）を読み込めませんでした。通信環境を確認して再読み込みしてください。'); return; }
+    if (!window.__OMNI_NATIVE__&&typeof window.THREE === 'undefined') { fatal('3D表示部品（Three.js）を読み込めませんでした。通信環境を確認して再読み込みしてください。'); return; }
     if (!VIDEO) { fatal('動画コードで defineVideo({...}) が実行されていません。構文エラーがないか確認してください。'); return; }
     try { init(); }
     catch (e) { fatal('動画の構築エラー: ' + errText(e)); }
@@ -4226,6 +4295,22 @@ const THREE_URL = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.mi
 const ABCJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/abcjs/6.2.3/abcjs-basic-min.js';
 const MODEL_MARKER = 'OMNIMOTION_VIDEO_V1';
 const CPP_FRAME_LINE='// OMNIMOTION_CPP_SCENE_V1';
+const NATIVE_LINE='// OMNIMOTION_NATIVE_V1';
+function nativeFilm(code){
+    return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_NATIVE_V1[ \t]*(?:\r?\n|$)/.test(code);
+}
+const NATIVE_SPEC=[
+    '【新作C++専用仕様・描画に関する旧仕様より優先】',
+    '先頭2行は順番に // OMNIMOTION_VIDEO_V1 と '+NATIVE_LINE+' 。その後defineVideoを1回呼ぶ。動画は単一のJSテキストファイルで納品。',
+    '立体造形、頂点生成、投影、隠面処理、材質、光、人物、動物、粒子、カメラを作品固有のC++で実装。Three.js、ctx.actor、ctx.mesh、DOM、外部読込は禁止。字幕・声・転換・音楽・再生はアプリが担当。',
+    'defineVideoの最上位にcppSource（C++全文のJSON文字列）とcpp（コンパイル済みWasmの改行なしBase64文字列）を格納。各scene.cppで個別モジュールも指定可能。全シーンにcamera:{manual:true}を付ける。',
+    'C++の入口は extern "C" unsigned* frame(int w,int h,float time,float local,int index,int speaker)。w,hは可変で各最大1280、積は最大921600。timeは全体秒、localはシーン秒、indexは0始まりの全体シーン番号、speakerはcast記載順の1始まり、無声0。左上から行順RGBA8、alpha255、毎回全画素を描画して非ゼロの先頭アドレスを返す。静的バッファ使用。時刻から直接再現できる描画にする。',
+    '例のビルドコマンドは python -m ziglang c++ -target wasm32-freestanding -O3 -nostdlib -fno-exceptions -fno-rtti -Wl,--no-entry -Wl,--export=frame -Wl,-s film.cpp -o film.wasm 。Wasmのimportは0、exportはmemoryとframe必須。標準ライブラリや外部数学関数への依存を避ける。',
+    'AI側で必ずコンパイル、全シーンのframe呼出しと出力範囲の検査を行い、生成した実バイト列をBase64化しソースとセットで埋め込む。ダミー禁止。コンパイルできない場合は明記する。映像の修正時は再ビルドしcppSourceとcppを同時に更新。台詞だけの変更なら再ビルド不要。',
+    '旧仕様のcameraや3D用ctxの説明は無効。映像の追加描画もC++で行い、JSのsetup/update/drawは使わない。',
+    '長編は第2パート以降extendVideo形式を維持。新規シーンごとにcppとcppSourceを添えるか、同一パート内で共有する。既存シーンのモジュールは置き換えない。',
+    'JS側で使えるのはctx.state、ctx.data、ctx.TAU、ctx.sound、ctx.drawText、ctx.curve、ctx.clamp/lerp/smooth/ease/range。3D描画は必ずC++内で完結させる。'
+].join('\n');
 function usesCppFrame(code){
     return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_CPP_SCENE_V1[ \t]*(?:\r?\n|$)/.test(code);
 }
@@ -4603,6 +4688,7 @@ function buildPartOutputText(n) {
 function getAudienceTexts(code) {
     const source = String(code || '');
     const texts = [];
+    if(nativeFilm(source))texts.push(NATIVE_SPEC);
     if(usesCppFrame(source))texts.push('全編C++描画の作品。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
     if (/\bcast\s*:/.test(source)) texts.push(PRESERVE_TEXT);
     if (/\bextendVideo\s*\(/.test(source)) texts.push(PART_SPEC_TEXT);
@@ -4833,8 +4919,9 @@ function buildRuntimeDocument(code, opts = {}) {
     const safeCode = String(code || '').replace(/<\/script/gi, '<\\/script');
     const modelLines = safeCode.split('\n').length;
     const cppFrameFlag=usesCppFrame(code)?'true':'false';
+    const native=nativeFilm(code);
     let prefix = head + boot
-        + '<script src="' + THREE_URL + '"><\/script>\n'
+        + (native?'<script>window.__OMNI_NATIVE__=true;<\/script>\n':'<script src="' + THREE_URL + '"><\/script>\n')
         + (/\bbgm\s*:/.test(safeCode) ? '<script src="' + ABCJS_URL + '" data-optional="bgm"><\/script>\n' : '')
         + '<script>window.__OMNI_CPP_FRAME__='+cppFrameFlag+';window.__SIM_MODEL_LINE_OFFSET__=__OFFSET__;window.__SIM_MODEL_LINES__=' + modelLines + ';<\/script>\n'
         + '<script>\n';
@@ -5304,9 +5391,12 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
         length.split ? PART_SPEC_TEXT : '',
         length.split ? SPLIT_CREATE_TEXT : '',
         CREATE_OUTPUT_TEXT,
-        '・新作は先頭行の直後、2行目に必ず '+CPP_FRAME_LINE+' を単独で書く。全シーン共通のC++描画エンジンを使う。人物以外の建物、自然、機械、乗り物、動物、光源、粒子もctxとThree.jsのシーン内に作る。移動・変形・カメラの時間補間にはctx.curveを活用する。字幕や図解は標準APIを使う。独自の描画ループやWasmの添付は不要。',
+        NATIVE_SPEC,
         FILE_OUTPUT_TEXT
-    ].filter(Boolean).join('\n\n');
+    ].filter(Boolean).map(item=>{
+        if(![MODE_TEXTS[mode],QUALITY_TEXT,RUNTIME_SPEC_TEXT].includes(item))return item;
+        return item.split('\n').filter(line=>!/(?:Three\.js|THREE\.|portraitV[23]|ctx\.(?:actor|mesh|group|lathe|sky|camera|tube|extrude|instances|particles|showOnly)|camera\.shots)/i.test(line)).join('\n');
+    }).join('\n\n');
 }
 
 // 長編の続きのパートを依頼する文。取り込み済みのパート番号から次の番号を決める。
@@ -6149,8 +6239,15 @@ function applyFullModel(code, raw) {
         if (!confirm(message)) return false;
     }
     const treatAsNew = decideTreatAsNewModel(current, code, treatAsNewRequested);
-    if(treatAsNew||(!current.trim()&&appState.pendingCppCreation)||
-       (current.trim()&&!treatAsNew&&usesCppFrame(current)))code=withCppFrame(code);
+    const required=treatAsNewRequested||(!current.trim()&&appState.pendingCppCreation)||(!treatAsNew&&nativeFilm(current));
+    if(required&&!nativeFilm(code)){
+        openFixModal();
+        showFixError('新作はC++専用の先頭2行とコンパイル済みcppが必要です。');
+        appState.nextReflectIsNew=treatAsNewRequested;
+        appState.nextNewInstruction=newInstructionText;
+        return false;
+    }
+    if(!nativeFilm(code)&&current.trim()&&!treatAsNew&&usesCppFrame(current))code=withCppFrame(code);
     appState.pendingCppCreation=false;
     pushSnapshot(current);
     setCode(code);
@@ -6320,6 +6417,11 @@ function applyPatches(fixes, raw) {
         code = code.slice(0, candidate.startIndex) + candidate.replacement + code.slice(candidate.endIndex);
     });
     if (plan.safe.length) {
+        if(nativeFilm(before)&&!nativeFilm(code)){
+            openFixModal();
+            showFixError('C++作品の先頭2行を維持してください。変更は反映していません。');
+            return false;
+        }
         const syntax = checkModelSyntax(code);
         if (syntax) {
             openFixModal();
