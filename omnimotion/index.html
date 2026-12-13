@@ -3350,7 +3350,14 @@ body.ctrl-hidden{cursor:none}
         return;
       }
       if(op===1){
+        if(filmCPU){
+          picG.imageSmoothingEnabled=true;
+          picG.imageSmoothingQuality='high';
+          og.imageSmoothingEnabled=true;
+          og.imageSmoothingQuality='high';
+        }
         paintPicture(s,W,H);
+        if(filmCPU)filmType(picG,s,W,H);
         og.globalAlpha=1;og.globalCompositeOperation='source-over';
         return;
       }
@@ -3527,14 +3534,7 @@ body.ctrl-hidden{cursor:none}
     const fps = perf.frames / perf.time;
     perf.frames = 0; perf.time = 0;
     if (!player.playing) return;
-    if(filmCPU){
-      if(fps<25&&renderScale>.5){
-        renderScale=Math.max(.5,renderScale-.125);
-        renderer.domElement.width=Math.round(RES.w*renderScale);
-        renderer.domElement.height=Math.round(RES.h*renderScale);
-      }
-      return;
-    }
+    if(filmCPU)return;
     if (fps < 28 && renderScale > 0.6) { renderScale = Math.max(0.6, renderScale - 0.2); renderer.setSize(Math.round(RES.w * renderScale), Math.round(RES.h * renderScale), false); }
     else if (fps < 22 && !perf.shadowsOff) {
       perf.shadowsOff = true;
@@ -3591,6 +3591,43 @@ body.ctrl-hidden{cursor:none}
   let firstFrame = true;
   let globalUpdateBroken = false;
   let filmCPU=null,filmFailed=false;
+  function filmType(g,s,w,h){
+    const list=s.def.typography;
+    if(!Array.isArray(list))return;
+    g.save();
+    try{
+      g.setTransform(1,0,0,1,0,0);
+      g.globalCompositeOperation='source-over';
+      g.textBaseline='middle';
+      g.lineJoin='round';
+      for(const a of list){
+        if(!a||!a.text)continue;
+        const t=player.sceneT-(Number(a.at)||0);
+        const end=Number(a.duration)||Infinity;
+        if(t<0||t>=end)continue;
+        const k=smooth(t/.57),align=a.align||'center';
+        const x=clamp(a.x??.5,0,1)*w;
+        const fs=clamp((a.size||.06)*w,12,h*.35);
+        const y=((a.y??.1)+.023*(1-k))*h+fs*.5;
+        const limit=align==='left'?w-x:align==='right'?x:2*Math.min(x,w-x);
+        const width=Math.min(w*.9,limit);
+        if(width<=0)continue;
+        g.globalAlpha=k*smooth((end-t)/.25);
+        g.textAlign=align;
+        const family=a.serif?'"Hiragino Mincho ProN","Yu Mincho",serif':'"Hiragino Sans","Noto Sans CJK JP","Yu Gothic",sans-serif';
+        const font=n=>(a.weight||700)+' '+n+'px '+family;
+        g.font=font(fs);
+        const size=fs*Math.min(1,width/Math.max(1,g.measureText(a.text).width));
+        g.font=font(size);
+        g.shadowColor='rgba(0,5,18,.78)';
+        g.shadowBlur=size*.14;
+        g.shadowOffsetY=size*.055;
+        g.fillStyle='#fff';
+        g.fillStyle=a.color||'#fff';
+        g.fillText(a.text,x,y,width);
+      }
+    }finally{g.restore();}
+  }
   function setupFilmCPU(){
     renderScale=Math.min(1,1280/Math.max(RES.w,RES.h),Math.sqrt(921600/(RES.w*RES.h)));
     const cv=makeCanvas(Math.floor(RES.w*renderScale),Math.floor(RES.h*renderScale)),g=cv.getContext('2d',{alpha:false});
@@ -3602,6 +3639,32 @@ body.ctrl-hidden{cursor:none}
     }};
     const modules=new Map();
     let previous=null,image=null,lastTime=-1,lastSpeaker=-2,source='';
+    const ceiling=renderScale;
+    let slow=0,fast=0,filtered=null,luma=null;
+    function antialias(src,w,h){
+      if(!filtered||filtered.width!==w||filtered.height!==h){
+        filtered=g.createImageData(w,h);
+        luma=new Uint8Array(w*h);
+      }
+      const d=filtered.data,p=src.data;
+      d.set(p);
+      for(let i=0,j=0;i<luma.length;i++,j+=4)
+        luma[i]=(p[j]*3+p[j+1]*6+p[j+2])/10;
+      for(let y=1;y<h-1;y++)for(let i=y*w+1,e=i+w-2;i<e;i++){
+        const c=luma[i],l=luma[i-1]-c,r=luma[i+1]-c;
+        const a=Math.abs(l)>Math.abs(r)?-1:1;
+        const u=a===1?r:l;
+        if(Math.abs(u)<24||Math.min(Math.abs(l),Math.abs(r))>Math.abs(u)*.4)continue;
+        const t=luma[i-w]-c,b=luma[i+w]-c;
+        const z=Math.abs(t)>Math.abs(b)?-w:w,v=z===w?b:t;
+        if(u*v<=0||Math.abs(v)<24||Math.min(Math.abs(t),Math.abs(b))>Math.abs(v)*.4)continue;
+        if(Math.abs(luma[i+a+z]-c)<Math.min(Math.abs(u),Math.abs(v))*.55)continue;
+        const f=.16*Math.min(1,Math.min(Math.abs(u),Math.abs(v))/64);
+        for(let j=i*4;j<i*4+3;j++)
+          d[j]=p[j]+f*(p[j+a*4]+p[j+z*4]-2*p[j]);
+      }
+      return filtered;
+    }
     function load(base64){
       if(typeof base64!=='string'||!base64)throw Error('cppにコンパイル済みWasmがありません');
       if(!modules.has(base64)){
@@ -3621,7 +3684,13 @@ body.ctrl-hidden{cursor:none}
           throw Error('Wasmにmemoryまたはframeがありません');
         source=key;image=null;
       }
-      const w=cv.width,h=cv.height,t=globalTime(),who=ctx.state.speaker;
+      const recording=typeof rec!=="undefined"&&rec&&rec.recorder;
+      if(!player.playing||previous!==s||recording){
+        renderScale=ceiling;slow=fast=0;
+      }
+      const w=Math.floor(RES.w*renderScale),h=Math.floor(RES.h*renderScale);
+      if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
+      const started=performance.now(),t=globalTime(),who=ctx.state.speaker;
       const speaker=who?Object.keys(VIDEO.cast||{}).indexOf(who)+1:0;
       if(previous===s&&lastTime===t&&lastSpeaker===speaker&&image&&image.width===w&&image.height===h)return;
       if(w>1280||h>1280||w*h>921600)throw Error('C++描画サイズ超過');
@@ -3630,7 +3699,16 @@ body.ctrl-hidden{cursor:none}
       if(!Number.isInteger(ptr)||ptr<=0||ptr+len>mem.byteLength)throw Error('frameの画素領域が不正です');
       if(!image||image.data.buffer!==mem||image.data.byteOffset!==ptr||image.width!==w||image.height!==h)
         image=new ImageData(new Uint8ClampedArray(mem,ptr,len),w,h);
-      g.putImageData(image,0,0);
+      g.putImageData(antialias(image,w,h),0,0);
+      const cost=performance.now()-started;
+      if(player.playing&&!recording){
+        slow=cost>42?slow+1:Math.max(0,slow-1);
+        fast=cost<24?fast+1:0;
+        if(slow>=12||fast>=45){
+          renderScale=clamp(renderScale+(slow>=12?-.1:.1)*ceiling,.8*ceiling,ceiling);
+          slow=fast=0;
+        }
+      }
       previous=s;lastTime=t;lastSpeaker=speaker;
     };
     cppFrame=makeCppFrame();
@@ -4307,7 +4385,9 @@ const NATIVE_SPEC=[
     'C++の入口は extern "C" unsigned* frame(int w,int h,float time,float local,int index,int speaker)。w,hは可変で各最大1280、積は最大921600。timeは全体秒、localはシーン秒、indexは0始まりの全体シーン番号、speakerはcast記載順の1始まり、無声0。左上から行順RGBA8、alpha255、毎回全画素を描画して非ゼロの先頭アドレスを返す。静的バッファ使用。時刻から直接再現できる描画にする。',
     '例のビルドコマンドは python -m ziglang c++ -target wasm32-freestanding -O3 -nostdlib -fno-exceptions -fno-rtti -Wl,--no-entry -Wl,--export=frame -Wl,-s film.cpp -o film.wasm 。Wasmのimportは0、exportはmemoryとframe必須。標準ライブラリや外部数学関数への依存を避ける。',
     'AI側で必ずコンパイル、全シーンのframe呼出しと出力範囲の検査を行い、生成した実バイト列をBase64化しソースとセットで埋め込む。ダミー禁止。コンパイルできない場合は明記する。映像の修正時は再ビルドしcppSourceとcppを同時に更新。台詞だけの変更なら再ビルド不要。',
-    '旧仕様のcameraや3D用ctxの説明は無効。映像の追加描画もC++で行い、JSのsetup/update/drawは使わない。',
+    '旧仕様のcameraや3D用ctxの説明は無効。立体と映像はC++で描き、JSのsetup/update/drawは使わない。',
+    '画面上の見出し・数値・説明はC++のビットマップ文字を禁止。各シーン直下にtypography:[{text:"見出し",at:0,duration:3,x:0.5,y:0.09,size:0.065,align:"center",color:"#ffffff",weight:700,serif:false}]を指定。x,yは画面比率でyは上端、sizeは画面幅比、alignはleft/center/right。秒単位、1行1要素。字幕やタイトルと重ねない。従来のlinesは維持。',
+    '立体の品質要件。奥行きバッファを毎フレーム初期化し、近面クリッピングと透視補正を行う。曲面は頂点法線を補間。輪郭はエッジ付近で複数点の被覆率を評価。主光・環境光・反射光・接地影を分離し、粗さに応じた鏡面反射と面取りを施す。肌・布・金属の質感を区別する。線形空間で照明を計算し階調圧縮後にsRGB化。背景、中景、前景の視差を設計し、遠景は距離に応じてコントラストを下げる。負荷は画面外の除外と遠景の簡略化で抑える。',
     '長編は第2パート以降extendVideo形式を維持。新規シーンごとにcppとcppSourceを添えるか、同一パート内で共有する。既存シーンのモジュールは置き換えない。',
     'JS側で使えるのはctx.state、ctx.data、ctx.TAU、ctx.sound、ctx.drawText、ctx.curve、ctx.clamp/lerp/smooth/ease/range。3D描画は必ずC++内で完結させる。'
 ].join('\n');
