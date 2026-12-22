@@ -3176,15 +3176,17 @@
     scene = new T.Scene();
     camera = new T.PerspectiveCamera(42, 1, 0.01, 200);
     buildEnvironment();
-    scene.add(new T.HemisphereLight(0xcfe2ff, 0x1d2129, 0.35));
-    keyLight = new T.DirectionalLight(0xffffff, 2.1);
+    // look:"studio" のモデルだけ、明暗差を強めた照明にする。
+    var studioLook = MODEL.look === 'studio';
+    scene.add(new T.HemisphereLight(0xcfe2ff, 0x1d2129, studioLook ? 0.22 : 0.35));
+    keyLight = new T.DirectionalLight(studioLook ? 0xfff6ea : 0xffffff, studioLook ? 2.4 : 2.1);
     keyLight.castShadow = true;
     var shadowSize = preferredShadowSize();
     keyLight.shadow.mapSize.set(shadowSize, shadowSize);
     keyLight.shadow.bias = -0.00032;
     keyLight.shadow.normalBias = 0.012;
     scene.add(keyLight); scene.add(keyLight.target);
-    var rim = new T.DirectionalLight(0x9cc8ff, 0.8);
+    var rim = new T.DirectionalLight(0x9cc8ff, studioLook ? 1.3 : 0.8);
     rim.position.set(-5, 3, -6);
     scene.add(rim);
     ground = new T.Mesh(new T.PlaneGeometry(1, 1), new T.ShadowMaterial({ opacity: 0.34 }));
@@ -5133,7 +5135,10 @@
     if (fps < 28) {
       perf.stable = 0;
 
-      if (pixelRatio > RENDER_QUALITY.minPixelRatio) {
+      if (studio.active && pixelRatio <= 1.5) {
+        // 解像度を下げても重い端末では、陰影と光の重ね描きを先に止める。
+        stopStudio('描画負荷が高いため');
+      } else if (pixelRatio > RENDER_QUALITY.minPixelRatio) {
         next = Math.max(RENDER_QUALITY.minPixelRatio, pixelRatio - 0.5);
       } else if (fps < 24 && !perf.shadowsOff && keyLight.castShadow && renderer.shadowMap.enabled) {
         setKeyShadow(false);
@@ -5206,6 +5211,270 @@
     if (!renderer || !ctx) { post('thumb', { dataUrl: '' }); return; }
     thumbPending = true;
   });
+  // ============================================================
+  // 光と陰影の強化（look:"studio" を宣言したモデルだけで有効）
+  // 通常の描画結果の上へ、すき間・接地部の陰（AO）と、明るい部分の光のにじみを重ねる。
+  // 通常の描画経路は変えないため、失敗時や低速時は重ねる処理だけを止める。
+  // ============================================================
+  var studio = {
+    wanted: false, active: false, w: 0, h: 0, sig: '', scanAt: 0,
+    depth: null, ao: null, aoBlur: null, glowA: null, glowB: null, copy: null,
+    depthMat: null, mats: null, scene: null, cam: null, quad: null, origin: null, size: null
+  };
+  var STUDIO_VERT = 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  var STUDIO_AO = [
+    '#include <packing>',
+    'varying vec2 vUv;',
+    'uniform sampler2D tMap; uniform mat4 uProj; uniform mat4 uProjInv; uniform vec2 uTexel; uniform float uRadius;',
+    'vec3 viewPos(vec2 uv) {',
+    '  float d = unpackRGBAToDepth(texture2D(tMap, uv));',
+    '  vec4 p = uProjInv * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);',
+    '  return p.xyz / p.w;',
+    '}',
+    'void main() {',
+    '  if (unpackRGBAToDepth(texture2D(tMap, vUv)) > 0.99999) { gl_FragColor = vec4(1.0); return; }',
+    '  vec3 P = viewPos(vUv);',
+    '  vec3 r = viewPos(vUv + vec2(uTexel.x, 0.0)) - P, l = P - viewPos(vUv - vec2(uTexel.x, 0.0));',
+    '  vec3 u = viewPos(vUv + vec2(0.0, uTexel.y)) - P, b = P - viewPos(vUv - vec2(0.0, uTexel.y));',
+    '  vec3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(b.z) ? u : b));',
+    '  float span = min(0.16, uRadius * uProj[1][1] * 0.5 / max(1e-5, -P.z));',
+    '  vec2 cell = mod(floor(gl_FragCoord.xy), 4.0);',
+    '  float spin = (cell.x + cell.y * 4.0) * 0.3927;',
+    '  float sum = 0.0;',
+    '  for (int i = 0; i < 12; i++) {',
+    '    float k = (float(i) + 0.5) / 12.0, a = float(i) * 2.39996 + spin;',
+    '    vec2 uv = vUv + vec2(cos(a) * uTexel.x / uTexel.y, sin(a)) * span * k;',
+    '    uv = (floor(uv / uTexel) + 0.5) * uTexel;',
+    '    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) continue;',
+    '    vec3 v = (viewPos(uv) - P) / uRadius;',
+    '    float vv = dot(v, v), f = max(1.0 - vv, 0.0);',
+    '    sum += f * f * f * max((dot(v, n) - 0.03) / (0.02 + vv), 0.0);',
+    '  }',
+    '  gl_FragColor = vec4(vec3(clamp(1.0 - sum * 0.32, 0.0, 1.0)), 1.0);',
+    '}'
+  ].join('\n');
+  // 4×4画素の模様をならす。奥行きが離れた画素は混ぜず、輪郭のにじみを防ぐ。
+  var STUDIO_AO_BLUR = [
+    '#include <packing>',
+    'varying vec2 vUv;',
+    'uniform sampler2D tMap; uniform sampler2D tDepth; uniform mat4 uProjInv; uniform vec2 uTexel; uniform float uRadius;',
+    'float viewZ(vec2 uv) {',
+    '  vec4 p = uProjInv * vec4(uv * 2.0 - 1.0, unpackRGBAToDepth(texture2D(tDepth, uv)) * 2.0 - 1.0, 1.0);',
+    '  return p.z / p.w;',
+    '}',
+    'void main() {',
+    '  float z = viewZ(vUv), sum = 0.0, total = 0.0;',
+    '  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {',
+    '    vec2 uv = vUv + (vec2(float(x), float(y)) - 1.5) * uTexel;',
+    '    float w = max(0.001, 1.0 - abs(viewZ(uv) - z) / (uRadius * 0.5));',
+    '    sum += texture2D(tMap, uv).r * w; total += w;',
+    '  }',
+    '  gl_FragColor = vec4(vec3(sum / total), 1.0);',
+    '}'
+  ].join('\n');
+  var STUDIO_AO_OUT = [
+    'varying vec2 vUv;',
+    'uniform sampler2D tMap; uniform float uAmount;',
+    'void main() { gl_FragColor = vec4(0.008, 0.012, 0.02, (1.0 - texture2D(tMap, vUv).r) * uAmount); }'
+  ].join('\n');
+  // 白い面は控えめに、色のついた発光は強めに取り出す。
+  var STUDIO_BRIGHT = [
+    'varying vec2 vUv;',
+    'uniform sampler2D tMap; uniform vec2 uTexel;',
+    'vec3 pick(vec2 uv) {',
+    '  vec3 c = texture2D(tMap, uv).rgb;',
+    '  float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));',
+    '  return c * smoothstep(0.82, 1.0, hi) * mix(0.12, 1.0, (hi - lo) / max(hi, 0.001));',
+    '}',
+    'void main() {',
+    '  gl_FragColor = vec4((pick(vUv + uTexel) + pick(vUv - uTexel) + pick(vUv + vec2(uTexel.x, -uTexel.y)) + pick(vUv + vec2(-uTexel.x, uTexel.y))) * 0.25, 1.0);',
+    '}'
+  ].join('\n');
+  var STUDIO_GLOW_BLUR = [
+    'varying vec2 vUv;',
+    'uniform sampler2D tMap; uniform vec2 uTexel;',
+    'void main() {',
+    '  vec3 c = texture2D(tMap, vUv).rgb * 0.1964;',
+    '  c += (texture2D(tMap, vUv + uTexel * 1.4118).rgb + texture2D(tMap, vUv - uTexel * 1.4118).rgb) * 0.2969;',
+    '  c += (texture2D(tMap, vUv + uTexel * 3.2941).rgb + texture2D(tMap, vUv - uTexel * 3.2941).rgb) * 0.0945;',
+    '  c += (texture2D(tMap, vUv + uTexel * 5.1765).rgb + texture2D(tMap, vUv - uTexel * 5.1765).rgb) * 0.0104;',
+    '  gl_FragColor = vec4(c, 1.0);',
+    '}'
+  ].join('\n');
+  var STUDIO_GLOW_OUT = [
+    'varying vec2 vUv;',
+    'uniform sampler2D tMap; uniform float uAmount;',
+    'void main() { vec3 c = texture2D(tMap, vUv).rgb * uAmount; gl_FragColor = vec4(c, max(c.r, max(c.g, c.b))); }'
+  ].join('\n');
+
+  function studioMaterial(fragment, uniforms, output) {
+    var m = new T.ShaderMaterial({
+      vertexShader: STUDIO_VERT, fragmentShader: fragment, uniforms: uniforms,
+      depthTest: false, depthWrite: false, transparent: !!output, toneMapped: false
+    });
+    if (!output) m.blending = T.NoBlending;
+    else if (output === 'glow') {
+      m.blending = T.CustomBlending;
+      m.blendSrc = T.OneFactor; m.blendDst = T.OneFactor;
+      m.blendSrcAlpha = T.OneFactor; m.blendDstAlpha = T.OneMinusSrcAlphaFactor;
+    }
+    return m;
+  }
+  function initStudio() {
+    studio.wanted = MODEL.look === 'studio';
+    if (!studio.wanted) return;
+    try {
+      studio.origin = new T.Vector2(0, 0);
+      studio.size = new T.Vector2();
+      studio.depthMat = new T.MeshDepthMaterial({ depthPacking: T.RGBADepthPacking, side: T.DoubleSide });
+      studio.depthMat.blending = T.NoBlending;
+      var texel = function () { return { value: new T.Vector2() }; };
+      var proj = { value: new T.Matrix4() }, inverse = { value: new T.Matrix4() };
+      var radius = { value: bounds.radius * 0.16 }, half = texel();
+      studio.mats = {
+        ao: studioMaterial(STUDIO_AO, { tMap: { value: null }, uProj: proj, uProjInv: inverse, uTexel: half, uRadius: radius }),
+        aoBlur: studioMaterial(STUDIO_AO_BLUR, { tMap: { value: null }, tDepth: { value: null }, uProjInv: inverse, uTexel: half, uRadius: radius }),
+        aoOut: studioMaterial(STUDIO_AO_OUT, { tMap: { value: null }, uAmount: { value: 0.8 } }, 'shade'),
+        bright: studioMaterial(STUDIO_BRIGHT, { tMap: { value: null }, uTexel: texel() }),
+        glowBlur: studioMaterial(STUDIO_GLOW_BLUR, { tMap: { value: null }, uTexel: texel() }),
+        glowOut: studioMaterial(STUDIO_GLOW_OUT, { tMap: { value: null }, uAmount: { value: 0.8 } }, 'glow')
+      };
+      studio.scene = new T.Scene();
+      studio.cam = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      studio.quad = new T.Mesh(new T.PlaneGeometry(2, 2), studio.mats.ao);
+      studio.quad.frustumCulled = false;
+      studio.scene.add(studio.quad);
+      studio.active = true;
+    } catch (e) { stopStudio(e); }
+  }
+  function freeStudioTargets() {
+    ['depth', 'ao', 'aoBlur', 'glowA', 'glowB', 'copy'].forEach(function (k) {
+      if (studio[k]) studio[k].dispose();
+      studio[k] = null;
+    });
+    studio.w = studio.h = 0;
+  }
+  function stopStudio(reason) {
+    studio.active = false;
+    freeStudioTargets();
+    console.warn('[OmniVoyager] 陰影と光の重ね描きを止め、通常の描画で続けます。', reason);
+  }
+  function syncStudioTargets() {
+    renderer.getDrawingBufferSize(studio.size);
+    var w = studio.size.x, h = studio.size.y;
+    if (studio.w === w && studio.h === h) return;
+    freeStudioTargets();
+    var target = function (scale, filter, depthBuffer) {
+      return new T.WebGLRenderTarget(Math.max(1, Math.ceil(w / scale)), Math.max(1, Math.ceil(h / scale)), {
+        minFilter: filter, magFilter: filter, format: T.RGBAFormat, depthBuffer: depthBuffer, stencilBuffer: false
+      });
+    };
+    studio.depth = target(2, T.NearestFilter, true);
+    studio.ao = target(2, T.LinearFilter, false);
+    studio.aoBlur = target(2, T.LinearFilter, false);
+    studio.glowA = target(4, T.LinearFilter, false);
+    studio.glowB = target(4, T.LinearFilter, false);
+    studio.copy = new T.DataTexture(null, w, h, T.RGBAFormat);
+    studio.copy.minFilter = studio.copy.magFilter = T.LinearFilter;
+    studio.copy.generateMipmaps = false;
+    studio.copy.needsUpdate = true;
+    studio.w = w; studio.h = h;
+  }
+  // 陰を落とすのは不透明な部品だけにする。表示の切り替え直後と、約1秒ごとに見直す。
+  function scanStudioLayers() {
+    var now = performance.now();
+    var sig = [view.xray, view.section, isolate.ids.join('|')].join('/');
+    if (sig === studio.sig && now - studio.scanAt < 1000) return;
+    studio.sig = sig; studio.scanAt = now;
+    scene.traverse(function (o) { if (o.isLight) o.layers.enable(1); });
+    root.traverse(function (o) {
+      if (!o.isMesh) return;
+      var solid = !o.userData.__isOverlay && !o.isSkinnedMesh && !o.morphTargetInfluences &&
+        materialsOf(o).every(function (m) { return m && !m.transparent && m.depthWrite && !m.wireframe; });
+      if (solid) o.layers.enable(1); else o.layers.disable(1);
+    });
+  }
+  function studioPass(material, target) {
+    studio.quad.material = material;
+    renderer.setRenderTarget(target);
+    renderer.render(studio.scene, studio.cam);
+  }
+  function renderStudioDepth() {
+    var near = camera.near, far = camera.far, mask = camera.layers.mask;
+    var oldMaterial = scene.overrideMaterial, oldBackground = scene.background, oldAuto = scene.autoUpdate;
+    var clear = renderer.getClearColor(new T.Color()), alpha = renderer.getClearAlpha();
+    var distance = camera.position.distanceTo(bounds.center), R = bounds.radius;
+    try {
+      // 奥行きの精度を上げるため、この描画だけ前後の範囲をモデルの近くへ絞る。
+      camera.near = Math.max(near, (distance - R * 1.05) * 0.5);
+      camera.far = Math.min(far, distance + R * 6);
+      camera.updateProjectionMatrix();
+      studio.mats.ao.uniforms.uProj.value.copy(camera.projectionMatrix);
+      studio.mats.ao.uniforms.uProjInv.value.copy(camera.projectionMatrixInverse);
+      camera.layers.set(1);
+      if (camera.position.y > ground.position.y) ground.layers.enable(1); else ground.layers.disable(1);
+      studio.depthMat.clippingPlanes = view.section ? [clipPlane] : null;
+      scene.overrideMaterial = studio.depthMat;
+      scene.background = null;
+      scene.autoUpdate = false;
+      renderer.setClearColor(0xffffff, 1);
+      renderer.setRenderTarget(studio.depth);
+      renderer.clear(true, true, false);
+      renderer.render(scene, camera);
+    } finally {
+      scene.overrideMaterial = oldMaterial;
+      scene.background = oldBackground;
+      scene.autoUpdate = oldAuto;
+      camera.layers.mask = mask;
+      camera.near = near; camera.far = far;
+      camera.updateProjectionMatrix();
+      renderer.setClearColor(clear, alpha);
+    }
+  }
+  function renderStudio() {
+    if (!studio.active) return;
+    var autoClear = renderer.autoClear, autoShadow = renderer.shadowMap.autoUpdate, m = studio.mats;
+    try {
+      syncStudioTargets();
+      scanStudioLayers();
+      renderer.autoClear = false;
+      renderer.shadowMap.autoUpdate = false;
+      renderStudioDepth();
+
+      m.ao.uniforms.uTexel.value.set(1 / studio.depth.width, 1 / studio.depth.height);
+      m.ao.uniforms.tMap.value = studio.depth.texture;
+      studioPass(m.ao, studio.ao);
+      m.aoBlur.uniforms.tMap.value = studio.ao.texture;
+      m.aoBlur.uniforms.tDepth.value = studio.depth.texture;
+      studioPass(m.aoBlur, studio.aoBlur);
+      m.aoOut.uniforms.tMap.value = studio.aoBlur.texture;
+      // 切り口は平らに塗って見せているため、断面表示中は陰を弱める。
+      m.aoOut.uniforms.uAmount.value = view.section ? 0.4 : 0.8;
+      studioPass(m.aoOut, null);
+
+      renderer.copyFramebufferToTexture(studio.origin, studio.copy);
+      m.bright.uniforms.tMap.value = studio.copy;
+      m.bright.uniforms.uTexel.value.set(1 / studio.w, 1 / studio.h);
+      studioPass(m.bright, studio.glowA);
+      [1, 2.2].forEach(function (spread) {
+        m.glowBlur.uniforms.tMap.value = studio.glowA.texture;
+        m.glowBlur.uniforms.uTexel.value.set(spread / studio.glowA.width, 0);
+        studioPass(m.glowBlur, studio.glowB);
+        m.glowBlur.uniforms.tMap.value = studio.glowB.texture;
+        m.glowBlur.uniforms.uTexel.value.set(0, spread / studio.glowA.height);
+        studioPass(m.glowBlur, studio.glowA);
+      });
+      m.glowOut.uniforms.tMap.value = studio.glowA.texture;
+      studioPass(m.glowOut, null);
+    } catch (e) {
+      stopStudio(e);
+    } finally {
+      renderer.setRenderTarget(null);
+      renderer.autoClear = autoClear;
+      renderer.shadowMap.autoUpdate = autoShadow;
+    }
+  }
+
   var firstFrame = true;
   function loop() {
     requestAnimationFrame(loop);
@@ -5244,6 +5513,7 @@
     }
     if (overlayActive) overlayMat.opacity = 0.14 + 0.16 * (0.5 + 0.5 * Math.sin(performance.now() * 0.006));
     renderer.render(scene, camera);
+    renderStudio();
     if (thumbPending) captureThumb();
     updateLabels();
     if (firstFrame) {
@@ -5280,6 +5550,7 @@
     if (typeof MODEL.build !== 'function') throw new Error('defineModel に build(ctx) 関数がありません');
     MODEL.build(ctx);
     finalizeModel();
+    initStudio();
     tour.steps = Array.isArray(MODEL.tour) ? MODEL.tour.filter(function (s) { return s && typeof s === 'object'; }) : [];
     orbit.target = bounds.center.clone();
     var R = bounds.radius, C = bounds.center;
@@ -5782,6 +6053,7 @@ defineModel({
   camera: { position: [2.75, 1.5, 2.5], target: [0, 0, -0.8] },
   section: { normal: [0, 0, -1], constant: -0.149 },
   sounds: true,
+  look: "studio",
   exposure: 1.0,
 
   build(ctx) {
@@ -6104,6 +6376,7 @@ defineModel({
     constant: 0.12
   },
 
+  look: "studio",
   exposure: 1.1,
   labels: true,
   kids: false,
@@ -11725,6 +11998,7 @@ const RUNTIME_SPEC_TEXT = [
     '  camera: { position: [x,y,z], target: [x,y,z] },      // 初期視点',
     '  section: { normal: [0,0,-1], constant: 0 },           // 断面: 点pで normal・p + constant < 0 の側が切り取られる（例: normal[0,0,-1], constant c → z > c を除去）',
     '  exposure: 1.0,                                       // 任意: 露出',
+    '  look: "studio",                                      // 陰影と光の強化（すき間・接地部の陰、発光のにじみ、明暗差のある照明）',
     '  labels: true,                                        // 任意: 初期のラベル表示',
     '  kids: true, narration: true,                         // 任意: こどもモード表示（ボタン名などがひらがな）/ 読み上げを最初からON',
     '  build(ctx) { /* 形状・部位・エフェクトを構築。共有したい値は ctx.data に入れる */ },',
@@ -11975,6 +12249,8 @@ const QUALITY_TEXT = [
     '・形状: 実物の比率と部品構成を一般的な技術知見に基づいて再現する。箱と円柱の寄せ集めで済ませず、lathe・tube・extrude・instances を使い分け、面取り・フランジ・ボルト・リブ・溝・継ぎ目などのディテールを加える。',
     '・内部構造: 外観だけでなく内部の主要部品を省略せずに作る。断面（section）と透視（xray）で内部が理解できる配置にし、section の切断面を適切に設定する。',
     '・材質: 金属・鋳物・塗装・ゴム・樹脂・ガラス・流体・生体組織などを ctx.mat で描き分け、色と roughness で質感差を出す。',
+    '・陰影と光: 新規作成と作り直しでは defineModel に look: "studio" を必ず入れる。既存モデルの修正では、光・影・質感・立体感の向上を頼まれた場合だけ追加し、それ以外の修正では付け外ししない。温度・流速などを色で読み取る面が主役の教材では、色が変わって見えるため入れない。',
+    '・look: "studio" では、部品のすき間、段差、ボルトの根元、床との接地部に自動で陰が付く。部品を浮かせたりめり込ませたりせず、合わせ目や段差を形状で作る。発光は火花・溶湯・ランプなど本当に光る部分だけに彩度のある色で使い、白い広い面を emissive にしない。陰やにじみを独自のシェーダーや半透明の板で重ねて作らない。',
     '・動作: 実際の動作原理に沿った連動（回転比、位相、往復運動、開閉タイミング、拍動など）を update で再現する。',
     '・エフェクト: 流体・気体・熱・火花・電流・力の伝わり方などを ctx.flow / ctx.particles と発光材質で表現し、働きが一目で分かるようにする。圧力・温度・速度の変化は色の変化でも示す。',
     '・部位: 学習に重要な部位を8〜25個 ctx.part で登録する。name は短い正式名称、desc は役割を40〜120字で説明する。',
