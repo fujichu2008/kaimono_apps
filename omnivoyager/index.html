@@ -1784,11 +1784,26 @@
   function setExperimentMeter(id, value) {
     var m = experiment.meters[expId(id)];
     if (!m) return false;
+    m.expectValue = value != null;
     var n = value == null ? NaN : expFinite(value, NaN);
     if (m.value === n || (Number.isNaN(m.value) && Number.isNaN(n))) return true;
     m.value = n;
     experiment.dirty = true;
     return true;
+  }
+
+  // 数値が入るはずの計測器が、計算上の時間で20秒以上も非有限値のままなら診断へ出す。
+  // 測定前の空欄（周期など）や、意図してnullを渡した計測器は対象にしない。
+  function watchExperimentMeters(dt) {
+    for (var i = 0; i < experiment.meterList.length; i++) {
+      var m = experiment.meterList[i];
+      if (Number.isFinite(m.value) || !m.expectValue) { m.badTime = 0; continue; }
+      m.badTime = (m.badTime || 0) + dt;
+      if (m.badTime < 20 || m.badReported) continue;
+      m.badReported = true;
+      expWarning('計測器の値が数値になっていません: ' + m.id);
+      post('diagnostics', { diagnostics: collectDiagnostics(diagMeshCount) });
+    }
   }
 
   function syncControlDisplay(c) {
@@ -1857,6 +1872,9 @@
       experiment.tourValues = null;
 
       if (typeof MODEL.onExperimentReset === 'function') {
+        // エラーで止まった計算も、初期状態に戻せるモデルなら再開する。
+        updateBroken = false;
+        fixedSimulation.broken = false;
         if (fixedSimulation.enabled) {
           fixedSimulation.accumulator = 0;
           fixedSimulation.ticks = 0;
@@ -2087,62 +2105,10 @@
   Object.freeze(simulationClock);
 
   // ============================================================
-  // PHASE 3: C++ / WebAssembly 数値演算エンジン
-  // 必要なモデルが最初に呼び出したときだけ初期化する。
-  // WASM非対応・初期化失敗・演算失敗時は同じ計算式のJSへ移行。
-  // 演算状態の正本はモデル側に保持し、WASMには永続化しない。
+  // PHASE 3: 振り子の数値演算
+  // 1回の計算がごく軽く、WASMにしても速くならないためJSで計算する。
+  // 演算状態の正本はモデル側に保持する。
   // ============================================================
-
-  /*
-    内蔵WASMの再生成用C++ソース（ov.cpp）
-
-    extern "C" double sine(double) __attribute__((import_module("m"),import_name("s")));
-    static double out;
-    extern "C" double step(double x,double v,double k,double h){
-      v += (-k*sine(x))*h*0.5;
-      x += v*h;
-      out = v + (-k*sine(x))*h*0.5;
-      return x;
-    }
-    extern "C" double velocity(){return out;}
-
-    ビルド環境: Zig 0.13.0
-    zig c++ -target wasm32-freestanding -nostdlib -Oz -ffp-contract=off -Wl,--no-entry -Wl,--export=step -Wl,--export=velocity -Wl,--strip-all -Wl,-z,stack-size=0 ov.cpp -o ov.wasm
-
-    生成したov.wasmをBase64化してencodedを更新する。
-    通常のモデル作成・利用時にはコンパイラも外部ファイルも不要。
-    sinはJavaScriptとWASMで同じMath.sinを使用する。
-  */
-
-  var simKernel = null;
-  var simTried = false;
-
-  function disableSimKernel(e) {
-    simKernel = null;
-    console.warn('[OmniVoyager] 演算をJavaScriptで続行します。', e);
-  }
-
-  function getSimKernel() {
-    if (simTried) return simKernel;
-    simTried = true;
-    try {
-      if (typeof WebAssembly === 'undefined' || typeof atob !== 'function') return null;
-      var encoded = 'AGFzbQEAAAABEgNgAXwBfGAEfHx8fAF8YAABfAIHAQFtAXMAAAMDAgECBQMBAAEGBgF/AUEACwccAwZtZW1vcnkCAARzdGVwAAEIdmVsb2NpdHkAAgpbAk0AIAEgABCAgICAACACoiADokQAAAAAAADgP6KhIQFBACABIAEgA6IgAKAiABCAgICAACACoiADokQAAAAAAADgP6KhOQOAgICAACAACwsAQQArA4CAgIAACw==';
-      var raw = atob(encoded);
-      var bytes = new Uint8Array(raw.length);
-      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      var mod = new WebAssembly.Module(bytes);
-      var api = new WebAssembly.Instance(mod, { m: { s: Math.sin } }).exports;
-      var x = api.step(0, 1, 2, 0.125);
-      if (x !== 0.125 || api.velocity() !== 1 - Math.sin(0.125) * 0.125) {
-        throw new Error('演算モジュールの初期検査に失敗しました');
-      }
-      simKernel = api;
-    } catch (e) {
-      disableSimKernel(e);
-    }
-    return simKernel;
-  }
 
   function pendulumStep(body, k, h) {
     var x = body && body.theta;
@@ -2151,24 +2117,10 @@
         !Number.isFinite(k) || k < 0 || !Number.isFinite(h) || h < 0) {
       throw new Error('ctx.sim.pendulumStep: 角度・角速度・重力加速度/長さ・時間刻みを確認してください');
     }
-    var api = getSimKernel();
-    var nx, nv;
-    if (api) {
-      try {
-        nx = api.step(x, v, k, h);
-        nv = api.velocity();
-        if (!Number.isFinite(nx) || !Number.isFinite(nv)) throw new Error('演算結果が非有限値です');
-      } catch (e) {
-        disableSimKernel(e);
-        api = null;
-      }
-    }
-    if (!api) {
-      v += (-k * Math.sin(x)) * h * 0.5;
-      nx = x + v * h;
-      nv = v + (-k * Math.sin(nx)) * h * 0.5;
-      if (!Number.isFinite(nx) || !Number.isFinite(nv)) throw new Error('振り子の演算範囲を超えました');
-    }
+    v += (-k * Math.sin(x)) * h * 0.5;
+    var nx = x + v * h;
+    var nv = v + (-k * Math.sin(nx)) * h * 0.5;
+    if (!Number.isFinite(nx) || !Number.isFinite(nv)) throw new Error('振り子の演算範囲を超えました');
     body.theta = nx;
     body.omega = nv;
   }
@@ -2320,58 +2272,10 @@
   // ============================================================
   // PHASE 5: 流体・回転機械・物質収支
   // 数値状態はモデル側に保持する。
-  // 小規模な演算を共通API化し、WASMとJSで同じ式を使用する。
+  // 1行で済む軽い演算のため、WASMを介さずJSで計算する。
   // ============================================================
 
-  /*
-    内蔵WASMの再生成用C++ソース（p.cpp）
-
-    extern "C" double flow(double h,double k){return __builtin_sqrt(h/k);}
-    extern "C" double rotor(double w,double t,double j,double b,double dt){
-      return (j*w+t*dt)/(j+b*dt);
-    }
-    extern "C" double mass(double m,double in,double out,double dt){
-      return m+(in-out)*dt;
-    }
-
-    ビルド環境: Zig 0.13.0
-    zig c++ -target wasm32-freestanding -nostdlib -Oz -ffp-contract=off -Wl,--no-entry -Wl,--export=flow -Wl,--export=rotor -Wl,--export=mass -Wl,--strip-all -Wl,-z,stack-size=0 p.cpp -o p.wasm
-
-    生成したp.wasmをBase64化してgetProcessKernel内のデータを更新する。
-    利用者によるビルド、追加ファイル、設定は不要。
-  */
-
-  var processKernel;
-
-  function getProcessKernel() {
-    if (processKernel !== undefined) return processKernel;
-    processKernel = null;
-    try {
-      if (typeof WebAssembly === 'undefined' || typeof atob !== 'function') return null;
-      var raw = atob('AGFzbQEAAAABGANgAnx8AXxgBXx8fHx8AXxgBHx8fHwBfAMEAwABAgUDAQAABgYBfwFBAAsHIAQGbWVtb3J5AgAEZmxvdwAABXJvdG9yAAEEbWFzcwACCi8DCAAgACABo58LFgAgACACoiABIASioCADIASiIAKgowsNACABIAKhIAOiIACgCw==');
-      var bytes = Uint8Array.from(raw, function(c) { return c.charCodeAt(0); });
-      var api = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
-      if (api.flow(8, 2) !== 2 || api.rotor(1, 4, 2, 1, 1) !== 2 ||
-          api.mass(5, 2, 4, 0.5) !== 4) throw Error('演算の初期検査に失敗しました');
-      processKernel = api;
-    } catch (e) { stopProcessKernel(e); }
-    return processKernel;
-  }
-
-  function stopProcessKernel(e) {
-    processKernel = null;
-    console.warn('[OmniVoyager] 流体・回転・収支をJSで続行します。', e);
-  }
-
   function processValue(op, a, b, c, d, h) {
-    var api = getProcessKernel();
-    if (api) {
-      try {
-        var result = api[op](a, b, c, d, h);
-        if (Number.isFinite(result)) return result;
-        throw Error('演算範囲外');
-      } catch (e) { stopProcessKernel(e); }
-    }
     var v = op === 'flow' ? Math.sqrt(a/b) :
       op === 'rotor' ? (c*a+b*h)/(c+d*h) : a+(b-c)*d;
     if (!Number.isFinite(v)) throw Error('ctx.sim: 演算範囲外');
@@ -2409,13 +2313,171 @@
     return Math.max(0, next);
   }
 
+  // 異種材料・断熱外周・発熱・放熱に対応した二次元熱伝導。
+  // 外周は断熱。fixedで指定した格子だけ温度を保つ。安定条件を超える分は自動で分割する。
+  function heatField(a, w, h, options) {
+    var o = options || {};
+    var n = w * h, r = Number(o.r), k = o.conductivity, src = o.source, fixed = o.fixed;
+    var cooling = Number(o.cooling) || 0, ambient = Number(o.ambient) || 0;
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 3 || h < 3 || n > 24576 ||
+        !a || a.length !== n || !Number.isFinite(r) || r < 0 || cooling < 0 ||
+        (k && k.length !== n) || (src && src.length !== n) || (fixed && fixed.length !== n))
+      throw Error('ctx.sim.heatField: 格子寸法・配列の長さ・係数を確認してください');
+    var kMax = k ? 0 : 1, i, x, y, s;
+    if (k) for (i = 0; i < n; i++) {
+      if (!(k[i] >= 0)) throw Error('ctx.sim.heatField: conductivityは0以上にしてください');
+      if (k[i] > kMax) kMax = k[i];
+    }
+    var steps = Math.max(1, Math.ceil((4 * r * kMax + cooling) / 0.8));
+    if (!(steps <= 64)) throw Error('ctx.sim.heatField: 1回の計算量が大きすぎます。格子を粗くするか時間倍率を下げてください');
+    if (!batchScratch) batchScratch = new Float64Array(24576);
+    var d = batchScratch, rs = r / steps, cs = cooling / steps;
+    for (s = 0; s < steps; s++) {
+      for (i = 0; i < n; i++) d[i] = (src ? src[i] / steps : 0) - cs * (a[i] - ambient);
+      for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+          i = y * w + x;
+          var ki = k ? k[i] : 1, j, kj, q;
+          if (x + 1 < w) {
+            j = i + 1; kj = k ? k[j] : 1;
+            q = ki + kj > 0 ? rs * 2 * ki * kj / (ki + kj) * (a[j] - a[i]) : 0;
+            d[i] += q; d[j] -= q;
+          }
+          if (y + 1 < h) {
+            j = i + w; kj = k ? k[j] : 1;
+            q = ki + kj > 0 ? rs * 2 * ki * kj / (ki + kj) * (a[j] - a[i]) : 0;
+            d[i] += q; d[j] -= q;
+          }
+        }
+      }
+      for (i = 0; i < n; i++) if (!fixed || !fixed[i]) a[i] += d[i];
+    }
+    if (!batchFinite(a, n)) throw Error('ctx.sim.heatField: 演算範囲外');
+  }
+
+  // 二次元の流れ（格子ボルツマン法 D2Q9）。左から右へ流れ、solidの格子を障害物として扱う。
+  var LBM_CX = [0, 1, 0, -1, 0, 1, -1, -1, 1];
+  var LBM_CY = [0, 0, 1, 0, -1, 1, 1, -1, -1];
+  var LBM_W = [4 / 9, 1 / 9, 1 / 9, 1 / 9, 1 / 9, 1 / 36, 1 / 36, 1 / 36, 1 / 36];
+
+  function createFluid2D(w, h) {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 16 || h < 16 || w * h > 16384)
+      throw Error('ctx.sim.createFluid2D: 幅と高さは16以上、合計16384格子以下にしてください');
+    var n = w * h;
+    var fluid = {
+      width: w, height: h, solid: new Uint8Array(n), near: new Uint8Array(n),
+      ux: new Float32Array(n), uy: new Float32Array(n), rho: new Float32Array(n),
+      forceX: 0, forceY: 0, ready: false,
+      f: new Float64Array(n * 9), g: new Float64Array(n * 9),
+      reset: function () { fluid.ready = false; fluid.forceX = fluid.forceY = 0; }
+    };
+    return fluid;
+  }
+
+  function lbmEquilibrium(f, i, rho, ux, uy) {
+    var uu = 1.5 * (ux * ux + uy * uy);
+    for (var k = 0; k < 9; k++) {
+      var cu = 3 * (LBM_CX[k] * ux + LBM_CY[k] * uy);
+      f[i * 9 + k] = LBM_W[k] * rho * (1 + cu + 0.5 * cu * cu - uu);
+    }
+  }
+
+  function fluid2DStep(fluid, options) {
+    var o = options || {};
+    var u0 = o.speed == null ? 0.08 : Number(o.speed);
+    var nu = o.viscosity == null ? 0.02 : Number(o.viscosity);
+    var steps = o.steps == null ? 1 : Number(o.steps);
+    if (!fluid || !fluid.f || !(u0 >= 0 && u0 <= 0.12) || !(nu >= 0.01 && nu <= 0.2) ||
+        !Number.isInteger(steps) || steps < 1 || steps > 12)
+      throw Error('ctx.sim.fluid2DStep: speedは0〜0.12、viscosityは0.01〜0.2、stepsは1〜12にしてください');
+    var w = fluid.width, h = fluid.height, n = w * h, solid = fluid.solid, near = fluid.near;
+    var ux = fluid.ux, uy = fluid.uy, density = fluid.rho;
+    var omega = 1 / (3 * nu + 0.5), i, k, x, y;
+    if (!fluid.ready) {
+      // 対称なままだと渦が始まりにくいため、ごく小さな乱れを入れる。
+      for (i = 0; i < n; i++) {
+        ux[i] = solid[i] ? 0 : u0;
+        uy[i] = solid[i] ? 0 : u0 * 0.05 * Math.sin((i % w) * 0.21);
+        density[i] = 1;
+        lbmEquilibrium(fluid.f, i, 1, ux[i], uy[i]);
+        near[i] = 0;
+      }
+      // 障害物に接する格子だけ、壁での跳ね返りを計算する。
+      for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) for (k = 1; k < 9; k++) {
+        if (solid[(y + LBM_CY[k]) * w + x + LBM_CX[k]]) near[y * w + x] = 1;
+      }
+      fluid.ready = true;
+    }
+    for (var s = 0; s < steps; s++) {
+      var f = fluid.f, g = fluid.g, fx = 0, fy = 0;
+      for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+          i = y * w + x;
+          var o9 = i * 9;
+          if (solid[i]) {
+            ux[i] = uy[i] = 0; density[i] = 1;
+            lbmEquilibrium(g, i, 1, 0, 0);
+            continue;
+          }
+          if (x === 0 || y === 0 || y === h - 1) {
+            ux[i] = u0; uy[i] = 0; density[i] = 1;
+            lbmEquilibrium(g, i, 1, u0, 0);
+            continue;
+          }
+          if (x === w - 1) {
+            // 右端は一つ手前の状態を写し、流れをそのまま外へ出す。
+            for (k = 0; k < 9; k++) g[o9 + k] = g[o9 - 9 + k];
+            ux[i] = ux[i - 1]; uy[i] = uy[i - 1]; density[i] = density[i - 1];
+            continue;
+          }
+          var p = o9 - w * 9, q = o9 + w * 9;
+          var f0 = f[o9], f1 = f[o9 - 8], f2 = f[p + 2], f3 = f[o9 + 12], f4 = f[q + 4];
+          var f5 = f[p - 4], f6 = f[p + 15], f7 = f[q + 16], f8 = f[q - 1];
+          if (near[i]) {
+            if (solid[i - 1]) { f1 = f[o9 + 3]; fx -= 2 * f1; }
+            if (solid[i - w]) { f2 = f[o9 + 4]; fy -= 2 * f2; }
+            if (solid[i + 1]) { f3 = f[o9 + 1]; fx += 2 * f3; }
+            if (solid[i + w]) { f4 = f[o9 + 2]; fy += 2 * f4; }
+            if (solid[i - w - 1]) { f5 = f[o9 + 7]; fx -= 2 * f5; fy -= 2 * f5; }
+            if (solid[i - w + 1]) { f6 = f[o9 + 8]; fx += 2 * f6; fy -= 2 * f6; }
+            if (solid[i + w + 1]) { f7 = f[o9 + 5]; fx += 2 * f7; fy += 2 * f7; }
+            if (solid[i + w - 1]) { f8 = f[o9 + 6]; fx -= 2 * f8; fy += 2 * f8; }
+          }
+          var rho = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8;
+          var vx = (f1 + f5 + f8 - f3 - f6 - f7) / rho, vy = (f2 + f5 + f6 - f4 - f7 - f8) / rho;
+          ux[i] = vx; uy[i] = vy; density[i] = rho;
+          var base = 1 - 1.5 * (vx * vx + vy * vy), a = 3 * vx, b = 3 * vy, c = a + b, d = b - a;
+          var ra = omega * rho / 9, rd = ra * 0.25, keep = 1 - omega;
+          g[o9] = keep * f0 + 4 * ra * base;
+          g[o9 + 1] = keep * f1 + ra * (base + a + 0.5 * a * a);
+          g[o9 + 2] = keep * f2 + ra * (base + b + 0.5 * b * b);
+          g[o9 + 3] = keep * f3 + ra * (base - a + 0.5 * a * a);
+          g[o9 + 4] = keep * f4 + ra * (base - b + 0.5 * b * b);
+          g[o9 + 5] = keep * f5 + rd * (base + c + 0.5 * c * c);
+          g[o9 + 6] = keep * f6 + rd * (base + d + 0.5 * d * d);
+          g[o9 + 7] = keep * f7 + rd * (base - c + 0.5 * c * c);
+          g[o9 + 8] = keep * f8 + rd * (base - d + 0.5 * d * d);
+        }
+      }
+      fluid.f = g; fluid.g = f;
+      fluid.forceX = fx; fluid.forceY = fy;
+    }
+    if (!Number.isFinite(fluid.forceX + fluid.forceY) || !batchFinite(ux, n)) {
+      fluid.reset();
+      throw Error('ctx.sim.fluid2DStep: 流れの計算が発散しました。speedを下げるかviscosityを上げてください');
+    }
+  }
+
   var simApi = Object.freeze({
     pendulumStep: pendulumStep,
     heatStep: heatStep,
     particlesStep: particlesStep,
     pumpFlow: pumpFlow,
     rotorStep: rotorStep,
-    massStep: massStep
+    massStep: massStep,
+    heatField: heatField,
+    createFluid2D: createFluid2D,
+    fluid2DStep: fluid2DStep
   });
   var SPEEDS = [0.25, 0.5, 1, 2];
   var parts = {}, partList = [], effects = [];
@@ -2621,6 +2683,60 @@
     else if (o.axis === 'x') geo.rotateY(Math.PI / 2);
     return mesh(geo, material, o);
   }
+  // 角を丸めた箱。外形寸法は w・h・d のまま変わらない。
+  function roundedBox(w, h, d, radius, material, o) {
+    o = o || {};
+    var size = [Number(w) || 0.1, Number(h) || 0.1, Number(d) || 0.1];
+    var r = clamp(Number(radius) || 0, 0, Math.min(size[0], size[1], size[2]) * 0.499);
+    if (!(r > 0)) return mesh(new T.BoxGeometry(size[0], size[1], size[2]), material, o);
+    var seg = clamp(Math.floor(o.segments || 2), 1, 5) * 2 + 1;
+    var geo = new T.BoxGeometry(1, 1, 1, seg, seg, seg);
+    var pos = geo.attributes.position, nor = geo.attributes.normal, half = 0.5 / seg;
+    var p = [0, 0, 0], n = [0, 0, 0];
+    for (var i = 0; i < pos.count; i++) {
+      p[0] = pos.getX(i); p[1] = pos.getY(i); p[2] = pos.getZ(i);
+      for (var k = 0; k < 3; k++) n[k] = p[k] - (p[k] < 0 ? -half : half);
+      var len = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) || 1;
+      for (k = 0; k < 3; k++) {
+        n[k] /= len;
+        p[k] = (p[k] < 0 ? -1 : 1) * (size[k] / 2 - r) + n[k] * r;
+      }
+      pos.setXYZ(i, p[0], p[1], p[2]);
+      nor.setXYZ(i, n[0], n[1], n[2]);
+    }
+    return mesh(geo, material, o);
+  }
+  // 上下の縁を面取りした押し出し。輪郭と厚みは指定した寸法のまま、縁だけを内側へ削る。
+  function chamferExtrude(points, depth, chamfer, material, o) {
+    o = o || {};
+    var shp = makeShape(points);
+    (Array.isArray(o.holes) ? o.holes : []).forEach(function (hole) {
+      shp.holes.push(new T.Path(hole.map(function (q) { return new T.Vector2(q[0], q[1]); })));
+    });
+    var full = Number(depth) || 0.1;
+    var outline = shp.getPoints(), xs = [], ys = [];
+    outline.forEach(function (q) { xs.push(q.x); ys.push(q.y); });
+    var span = Math.min(Math.max.apply(null, xs) - Math.min.apply(null, xs), Math.max.apply(null, ys) - Math.min.apply(null, ys));
+    var c = clamp(Number(chamfer) || 0, 0, Math.min(full * 0.45, span * 0.2));
+    var geo = new T.ExtrudeGeometry(shp, {
+      depth: full - c * 2, bevelEnabled: c > 0, bevelThickness: c, bevelSize: c, bevelOffset: -c,
+      bevelSegments: 1, curveSegments: o.curveSegments || 24, steps: 1
+    });
+    geo.translate(0, 0, o.center ? c - full / 2 : c);
+    if (o.axis === 'y') geo.rotateX(-Math.PI / 2);
+    else if (o.axis === 'x') geo.rotateY(Math.PI / 2);
+    return mesh(geo, material, o);
+  }
+  // 流れの経路を等間隔の座標表にする。毎フレームの曲線計算を省き、見た目は変えない。
+  function makeFlowTable(curve, pointCount) {
+    var size = clamp(pointCount * 64, 256, 2048);
+    var data = new Float32Array((size + 1) * 3), p = new V3();
+    for (var i = 0; i <= size; i++) {
+      curve.getPointAt(i / size, p);
+      data[i * 3] = p.x; data[i * 3 + 1] = p.y; data[i * 3 + 2] = p.z;
+    }
+    return { size: size, data: data };
+  }
   function instances(geo, material, list, o) {
     o = o || {};
     list = Array.isArray(list) ? list : [];
@@ -2703,6 +2819,7 @@
     }
     if (!curve && typeof o.pathFn !== 'function') throw new Error('ctx.flow: path か pathFn を指定してください');
     var P = makePoints(n, o);
+    var table = curve ? makeFlowTable(curve, o.path.length) : null;
     var duration = Math.max(0.05, Number(o.duration) || 3);
     var spread = Number(o.spread) || 0;
     var base = new T.Color(o.color != null ? o.color : 0x66ccff);
@@ -2726,7 +2843,14 @@
           var it = items[i];
           it.u += du * it.m;
           if (it.u >= 1) it.u -= Math.floor(it.u);
-          if (curve) { curve.getPointAt(it.u, out); out.add(it.off); }
+          if (table) {
+            var tf = it.u * table.size, tk = Math.min(table.size - 1, Math.floor(tf));
+            var tw = tf - tk, tj = tk * 3, td = table.data;
+            out.set(
+              td[tj] + (td[tj + 3] - td[tj]) * tw + it.off.x,
+              td[tj + 1] + (td[tj + 4] - td[tj + 1]) * tw + it.off.y,
+              td[tj + 2] + (td[tj + 5] - td[tj + 2]) * tw + it.off.z);
+          }
           else {
             var r = o.pathFn(it.u, it.s, out, state.time);
             if (r && r.isVector3) out.copy(r);
@@ -4938,6 +5062,7 @@
       THREE: T, scene: scene, camera: camera, renderer: renderer, root: root, state: state, data: {},
       TAU: Math.PI * 2,
       mat: mat, mesh: mesh, group: group, lathe: lathe, tube: tube, extrude: extrude,
+      roundedBox: roundedBox, chamferExtrude: chamferExtrude,
       instances: instances, ring: ring, flow: flow, particles: particles, canvasTexture: canvasTexture,
       part: part,
       sound: sfxApi(),
@@ -5092,6 +5217,8 @@
       // fixedUpdate未登録モデルは従来と同じ可変時間刻みを使用する。
       // 固定演算モデルでは、演算した時間に描画とエフェクトを合わせる。
       var sdt = fixedSimulation.enabled ? advanceFixedSimulation(raw) : dt * state.speed;
+      // 流れと粒子は毎フレーム進め、スロー再生でも滑らかに見せる。
+      var fxDt = fixedSimulation.enabled && !fixedSimulation.broken ? dt * state.speed : sdt;
       state.time += sdt; state.dt = sdt;
       if (!updateBroken && typeof MODEL.update === 'function') {
         try { MODEL.update(ctx, state.time, sdt); }
@@ -5100,12 +5227,13 @@
       for (var i = 0; i < effects.length; i++) {
         var fx = effects[i];
         if (fx._broken) continue;
-        try { fx._update(sdt); }
+        try { fx._update(fxDt); }
         catch (e) { fx._broken = true; reportError('エフェクト更新エラー: ' + errText(e)); }
       }
     }
     tourTick(dt);
     sfxTick();
+    if (state.playing && experiment.meterList.length) watchExperimentMeters(state.dt);
     if (experiment.open) drawExperimentMeters(false);
     updateViewShift(dt);
     if (secGuide) secGuide.visible = view.section && performance.now() < secState.guideUntil;
@@ -9524,8 +9652,10 @@ defineModel({
     ctx.part("loop",{object:pipe,name:"循環配管",desc:"水が一周して戻ります。水色の粒は流れの向きと相対的な速さを示します。",labelAt:[-0.7,1.62,0]});
 
     d.draw=()=>{
-      wheel.rotation.z=d.angle;
-      for(let i=0;i<24;i++) d.path.getPointAt((d.phase+i/24)%1,d.dots[i].position);
+      // 固定演算の合間も動きをつなぎ、スロー再生を滑らかにする。
+      const lead=ctx.simulation.alpha*ctx.simulation.dt;
+      wheel.rotation.z=d.angle+d.w*lead;
+      for(let i=0;i<24;i++) d.path.getPointAt((d.phase+0.6*d.q*lead+i/24)%1,d.dots[i].position);
       ctx.setMeter("rpm",d.w*30/Math.PI);
       ctx.setMeter("rate",d.q);
       ctx.setMeter("head",d.head);
@@ -9553,6 +9683,9 @@ defineModel({
   update(ctx){ ctx.data.draw(); },
 
   onExperimentReset(ctx){ ctx.data.reset(); },
+
+  // ツアーの開始時と終了時に初期状態へ戻し、結果を持ち越さない。
+  onStep(ctx,step,index){ if(!step||index===0) ctx.data.reset(); },
 
   tour:[
     {
@@ -9629,7 +9762,7 @@ defineModel({
     const low=new T.Color(0xb2ecff),high=new T.Color(0x1327bd);
 
     d.draw=()=>{
-      shaft.rotation.y=d.angle;
+      shaft.rotation.y=d.angle+3*ctx.simulation.alpha*ctx.simulation.dt;
       liquid.color.copy(low).lerp(high,d.m/10);
       fresh.color.copy(low).lerp(high,ctx.input("feed",8)/10);
       jet.visible=drain.visible=ctx.input("through",5)>0;
@@ -9660,6 +9793,9 @@ defineModel({
   update(ctx){ ctx.data.draw(); },
 
   onExperimentReset(ctx){ ctx.data.reset(); },
+
+  // ツアーの開始時と終了時に初期状態へ戻し、結果を持ち越さない。
+  onStep(ctx,step,index){ if(!step||index===0) ctx.data.reset(); },
 
   tour:[
     {
@@ -11118,7 +11254,7 @@ defineModel({
     d.configAmplitude = -1;
 
     d.updateVisual = function () {
-      d.arm.rotation.z = d.theta;
+      d.arm.rotation.z = d.theta + d.omega * ctx.simulation.alpha * ctx.simulation.dt;
       d.cord.scale.y = d.length;
       d.cord.position.y = -d.length * 0.5;
       d.bob.position.y = -d.length;
@@ -11279,6 +11415,251 @@ defineModel({
 });
 </script>
 
+<!-- SAMPLE: 熱の伝わり方（異種材料の熱伝導） -->
+<script type="text/plain" id="sim-sample-heat">
+// SIMSTUDIO_MODEL_V1
+defineModel({
+  title: "熱の伝わり方｜材料で変わる速さ",
+  summary: "銅板の途中に別の材料をはさみ、熱がどこで止められるかを温度の色で観察します。",
+  camera: { position: [1.5, 1.7, 2.3], target: [0, 0.12, 0] },
+  section: { normal: [0, 0, -1], constant: 0 },
+  experimentNote: "長さ10cm・幅5cmの板を、実際の4倍の速さで計算しています。熱容量はどの材料も銅と同じとみなし、表面からの放熱も一定とした教育用の近似です。",
+
+  build(ctx) {
+    const T = ctx.THREE, d = ctx.data;
+    const W = d.W = 48, H = d.H = 24;
+    ctx.control({ id: "hot", label: "加熱側の温度", min: 40, max: 100, step: 5, value: 100, unit: "℃", digits: 0 });
+    ctx.control({ id: "mid", label: "中央の材料の熱伝導率（銅=100）", min: 2, max: 100, step: 2, value: 20, unit: "", digits: 0 });
+    ctx.meter({ id: "left", label: "中央の手前", unit: "℃", digits: 1, value: 20 });
+    ctx.meter({ id: "right", label: "板の右端", unit: "℃", digits: 1, value: 20 });
+    ctx.meter({ id: "sec", label: "経過時間", unit: "秒", digits: 0, value: 0 });
+
+    d.temp = new Float64Array(W * H);
+    d.k = new Float64Array(W * H);
+    d.fixed = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) d.fixed[y * W] = 1;
+
+    const copper = ctx.mat("copper"), steel = ctx.mat("steel"), dark = ctx.mat("castIron");
+    const insul = ctx.mat("ceramic", { color: 0xd8d2c4, roughness: 0.9 });
+    const base = ctx.roundedBox(2.7, 0.08, 1.4, 0.03, dark, { position: [0, -0.2, 0] });
+    const legs = [];
+    [-0.8, 0.8].forEach(x => legs.push(ctx.roundedBox(0.14, 0.17, 0.9, 0.02, insul, { position: [x, -0.08, 0] })));
+    const left = ctx.roundedBox(0.8, 0.08, 1, 0.012, copper, { position: [-0.6, 0.045, 0] });
+    const right = ctx.roundedBox(0.8, 0.08, 1, 0.012, copper, { position: [0.6, 0.045, 0] });
+    const mid = ctx.roundedBox(0.4, 0.08, 1, 0.012, steel, { position: [0, 0.045, 0] });
+
+    const heater = ctx.group({ position: [-1.09, 0.05, 0] });
+    ctx.roundedBox(0.18, 0.26, 1.08, 0.03, dark, { parent: heater });
+    d.glow = ctx.mat("emissive", { color: 0x2a0d05, emissive: 0xff5a1e, emissiveIntensity: 1.5 });
+    ctx.instances(new T.CylinderGeometry(0.022, 0.022, 0.03, 16), d.glow,
+      [-0.4, -0.2, 0, 0.2, 0.4].map(z => ({ position: [0, 0.135, z] })), { parent: heater });
+
+    // 温度場を頂点の色で表す面。
+    const geo = new T.PlaneGeometry(2, 1, W - 1, H - 1);
+    geo.rotateX(-Math.PI / 2);
+    d.color = new Float32Array(W * H * 3);
+    geo.setAttribute("color", new T.BufferAttribute(d.color, 3));
+    d.geo = geo;
+    const field = ctx.mesh(geo, new T.MeshBasicMaterial({ vertexColors: true, toneMapped: false, side: T.DoubleSide }),
+      { position: [0, 0.09, 0], shadow: false, noSection: true });
+
+    // 20℃=青、100℃=赤。凡例にも同じ式を使う。
+    d.paint = (t, out, j) => {
+      const s = ctx.clamp((t - 20) / 80, 0, 1);
+      out[j] = ctx.clamp(s * 2.6 - 0.7, 0.04, 1);
+      out[j + 1] = ctx.clamp(1.25 - Math.abs(s - 0.5) * 2.6, 0.06, 0.9);
+      out[j + 2] = ctx.clamp(1.1 - s * 2.4, 0.05, 1);
+    };
+    const legendTex = ctx.canvasTexture(512, 96, (g, w, h) => {
+      const c = [0, 0, 0];
+      g.fillStyle = "#141b24"; g.fillRect(0, 0, w, h);
+      for (let x = 0; x < 440; x++) {
+        d.paint(20 + 80 * x / 439, c, 0);
+        g.fillStyle = "rgb(" + c.map(v => Math.round(255 * Math.pow(v, 1 / 2.2))).join(",") + ")";
+        g.fillRect(36 + x, 10, 1, 36);
+      }
+      g.fillStyle = "#fff"; g.font = "bold 28px sans-serif"; g.textAlign = "center";
+      ["20℃", "60℃", "100℃"].forEach((s, i) => g.fillText(s, 56 + i * 200, 80));
+    });
+    const legend = ctx.mesh(new T.PlaneGeometry(1.5, 0.28),
+      new T.MeshBasicMaterial({ map: legendTex, toneMapped: false, side: T.DoubleSide }),
+      { position: [0, 0.38, -0.62], shadow: false, noSection: true });
+
+    ctx.part("heater", { object: heater, name: "加熱ブロック", desc: "板の左端を設定した温度に保ちます。ここから熱が右へ伝わります。", labelAt: [-1.09, 0.25, 0.3] });
+    ctx.part("copper", { object: [left, right], name: "銅板", desc: "熱をとてもよく伝える金属です。板の中の温度差が小さくなりやすいのが特徴です。", labelAt: [0.65, 0.12, 0.45] });
+    ctx.part("mid", { object: mid, name: "中央の材料", desc: "熱伝導率を変えられる部分です。銅を100とすると、鉄はおよそ20、ステンレス鋼はおよそ4です。", labelAt: [0, 0.12, 0.45] });
+    ctx.part("field", { object: field, name: "温度の色", desc: "青が低温、赤が高温です。色が急に変わる場所ほど、熱が伝わりにくくなっています。", labelAt: [-0.5, 0.12, -0.3] });
+    ctx.part("base", { object: [base].concat(legs), name: "台と断熱支持", desc: "板を支え、台へ熱が逃げにくくしています。計算では支持部への熱の移動を省いています。", labelAt: [0.9, -0.15, 0.6] });
+    ctx.part("legend", { object: legend, name: "温度の目盛り", desc: "表面の色がおよそ何度を表すかを示します。" });
+
+    d.draw = () => {
+      for (let i = 0; i < W * H; i++) d.paint(d.temp[i], d.color, i * 3);
+      geo.attributes.color.needsUpdate = true;
+      const row = (H >> 1) * W;
+      ctx.setMeter("left", d.temp[row + 17]);
+      ctx.setMeter("right", d.temp[row + W - 1]);
+      ctx.setMeter("sec", d.sec);
+      d.glow.emissiveIntensity = 0.3 + 1.6 * (ctx.input("hot", 100) - 20) / 80;
+    };
+    d.reset = () => { d.temp.fill(20); d.sec = 0; d.draw(); };
+    d.reset();
+  },
+
+  fixedUpdate(ctx, time, dt) {
+    const d = ctx.data, W = d.W, H = d.H, mid = ctx.input("mid", 20) / 100;
+    for (let y = 0; y < H; y++) {
+      d.temp[y * W] = ctx.input("hot", 100);
+      for (let x = 0; x < W; x++) d.k[y * W + x] = x >= 19 && x < 29 ? mid : 1;
+    }
+    // 銅の熱拡散率1.11e-4 m²/s、格子間隔0.1m÷48、時間は4倍速。
+    const t = dt * 4, dx = 0.1 / W;
+    ctx.sim.heatField(d.temp, W, H, { r: 1.11e-4 * t / (dx * dx), conductivity: d.k, fixed: d.fixed, cooling: 0.004 * t, ambient: 20 });
+    d.sec += t;
+  },
+
+  update(ctx) { ctx.data.draw(); },
+  onExperimentReset(ctx) { ctx.data.reset(); },
+  onStep(ctx) { ctx.data.reset(); },
+
+  tour: [
+    { id: "start", title: "熱は左から右へ", text: "左端を100℃に温めます。中央も銅と同じ伝わりやすさにすると、熱は途切れずに右へ進み、色がなめらかに変わります。", inputs: { hot: 100, mid: 100 }, camera: { position: [1.3, 1.6, 2.2], target: [0, 0.1, 0] }, focus: ["heater"], duration: 12 },
+    { id: "iron", title: "中央を鉄くらいにすると", text: "中央の伝わりやすさを銅の5分の1にしました。中央で色が急に変わり、右側が温まるのが遅くなります。", inputs: { hot: 100, mid: 20 }, camera: { position: [1.3, 1.6, 2.2], target: [0, 0.1, 0] }, focus: ["mid"], duration: 13 },
+    { id: "stainless", title: "ステンレスくらいにすると", text: "さらに伝わりにくい材料です。左側は熱がたまって高温のまま、右側はなかなか温まりません。鍋の取っ手に使われる理由の一つです。", inputs: { hot: 100, mid: 4 }, camera: { position: [1.3, 1.6, 2.2], target: [0, 0.1, 0] }, focus: ["mid", "copper"], duration: 14 },
+    { id: "try", title: "自分で試してみよう", text: "ツアーを終えて右側の実験を開くと、温度と材料を変えられます。右端の温度が上がる速さを比べてみてください。", inputs: { hot: 100, mid: 20 }, camera: { position: [1.5, 1.7, 2.3], target: [0, 0.12, 0] }, focus: [], duration: 10 }
+  ]
+});
+</script>
+
+<!-- SAMPLE: 流れと形（二次元の流れ） -->
+<script type="text/plain" id="sim-sample-fluid">
+// SIMSTUDIO_MODEL_V1
+defineModel({
+  title: "流れと形｜うしろにできる渦",
+  summary: "流れの中に置く物の形と速さを変え、うしろにできる渦と押される力を比べます。",
+  camera: { position: [0.3, 2.2, 2.0], target: [0, 0, 0.05] },
+  section: { normal: [0, 0, -1], constant: 0 },
+  experimentNote: "平面の中だけの流れを格子ボルツマン法で計算した教育用モデルです。実際の風より粘りの強いゆっくりした流れにあたり、力は比較用の相対値です。",
+
+  build(ctx) {
+    const T = ctx.THREE, d = ctx.data;
+    const W = d.W = 112, H = d.H = 48;
+    const S = d.S = 2.4 / W;
+    d.cx = 28; d.cy = (H - 1) / 2;
+    ctx.control({ id: "shape", label: "形（1 円・2 流線形・3 板）", min: 1, max: 3, step: 1, value: 1, digits: 0 });
+    ctx.control({ id: "speed", label: "流れの速さ", min: 30, max: 100, step: 10, value: 100, unit: "%", digits: 0 });
+    ctx.meter({ id: "force", label: "押される力（相対値）", unit: "", digits: 0, value: 0 });
+    ctx.meter({ id: "re", label: "レイノルズ数", unit: "", digits: 0, value: 0 });
+    d.fluid = ctx.sim.createFluid2D(W, H);
+    d.px = x => (x - (W - 1) / 2) * S;
+    d.pz = y => (y - (H - 1) / 2) * S;
+
+    const dark = ctx.mat("castIron"), body = ctx.mat("paint", { color: 0xffb24a }), steel = ctx.mat("steel");
+    const base = ctx.roundedBox(2.6, 0.08, 1.22, 0.03, dark, { position: [0, -0.06, 0] });
+    const rails = [-0.56, 0.56].map(z => ctx.roundedBox(2.5, 0.12, 0.05, 0.015, steel, { position: [0, 0.03, z] }));
+
+    // 流れの速さと渦を色にした面。
+    d.pixels = new Uint8Array(W * H * 4).fill(255);
+    d.tex = new T.DataTexture(d.pixels, W, H, T.RGBAFormat);
+    d.tex.magFilter = d.tex.minFilter = T.LinearFilter;
+    d.tex.encoding = T.sRGBEncoding;
+    d.tex.needsUpdate = true;
+    const plane = new T.PlaneGeometry(W * S, H * S);
+    plane.rotateX(Math.PI / 2);
+    const field = ctx.mesh(plane, new T.MeshBasicMaterial({ map: d.tex, toneMapped: false, side: T.DoubleSide }),
+      { shadow: false, noSection: true });
+
+    // 計算上の障害物と同じ寸法の立体を3種類作り、選んだものだけ表示する。
+    const at = [d.px(d.cx), 0, d.pz(d.cy)];
+    const wing = [];
+    for (let i = 0; i <= 20; i++) { const q = i / 20; wing.push([(q * 26 - 5) * S, 13 * Math.sqrt(q) * (1 - q) * S]); }
+    for (let i = 19; i > 0; i--) { const q = i / 20; wing.push([(q * 26 - 5) * S, -13 * Math.sqrt(q) * (1 - q) * S]); }
+    const bodyGroup = ctx.group();
+    d.bodies = [
+      ctx.mesh(new T.CylinderGeometry(5.3 * S, 5.3 * S, 0.2, 40), body, { parent: bodyGroup, position: [at[0], 0.1, at[2]] }),
+      ctx.chamferExtrude(wing, 0.2, 0.01, body, { parent: bodyGroup, axis: "y", position: at }),
+      ctx.roundedBox(3 * S, 0.2, 11 * S, 0.012, body, { parent: bodyGroup, position: [at[0], 0.1, at[2]] })
+    ];
+
+    // 流れに乗って動く目印。
+    const N = d.N = 420;
+    d.dots = new Float32Array(N * 3);
+    d.seed = i => { d.dots[i * 3] = d.px(1 + Math.random() * 3); d.dots[i * 3 + 1] = 0.03; d.dots[i * 3 + 2] = d.pz(2 + Math.random() * (H - 5)); };
+    d.dotGeo = new T.BufferGeometry();
+    d.dotGeo.setAttribute("position", new T.BufferAttribute(d.dots, 3));
+    const points = new T.Points(d.dotGeo, new T.PointsMaterial({ size: 0.017, color: 0xffffff, transparent: true, opacity: 0.8, depthWrite: false }));
+    points.frustumCulled = false;
+    points.userData.noSection = true;
+    ctx.root.add(points);
+
+    ctx.part("body", { object: bodyGroup, name: "流れの中の物体", desc: "円柱、流線形、板の3種類があります。正面から見た幅はほぼ同じにしてあります。", labelAt: [at[0], 0.24, at[2]] });
+    ctx.part("field", { object: field, name: "流れの色", desc: "明るい水色ほど速い流れです。赤と青は、互いに反対向きに回る渦を表します。", labelAt: [0.6, 0.03, 0.25] });
+    ctx.part("dots", { object: points, name: "目印の粒", desc: "流れに乗って運ばれる粒です。物体のうしろで巻き込まれる様子を追ってみましょう。", labelAt: [0.2, 0.04, -0.3] });
+    ctx.part("base", { object: [base].concat(rails), name: "水槽の枠", desc: "左から右へ一様に流れる水槽を表します。枠の摩擦は計算に含めていません。", labelAt: [1.1, 0.1, 0.56] });
+
+    d.reset = () => {
+      const f = d.fluid, shape = d.shape = ctx.input("shape", 1);
+      d.speed = ctx.input("speed", 100);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const X = x - d.cx, Y = y - d.cy, q = (X + 5) / 26;
+        f.solid[y * W + x] = shape === 1 ? (X * X + Y * Y <= 27 ? 1 : 0)
+          : shape === 2 ? (q >= 0 && q <= 1 && Math.abs(Y) <= 13 * Math.sqrt(q) * (1 - q) ? 1 : 0)
+          : (Math.abs(X) <= 1 && Math.abs(Y) <= 5 ? 1 : 0);
+      }
+      f.reset();
+      d.bodies.forEach((b, i) => { b.visible = i === shape - 1; });
+      for (let i = 0; i < N; i++) { d.seed(i); d.dots[i * 3] = d.px(1 + Math.random() * (W - 4)); }
+      d.force = 0;
+      d.draw();
+    };
+    d.draw = () => {
+      const f = d.fluid, u0 = Math.max(0.01, d.speed * 0.001);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, j = i * 4;
+        const v = Math.min(1, Math.sqrt(f.ux[i] * f.ux[i] + f.uy[i] * f.uy[i]) / u0 / 1.6);
+        let curl = 0;
+        if (x > 0 && x < W - 1 && y > 0 && y < H - 1)
+          curl = Math.max(-1, Math.min(1, (f.uy[i + 1] - f.uy[i - 1] - f.ux[i + W] + f.ux[i - W]) / u0 * 1.6));
+        d.pixels[j] = 10 + 40 * v + 200 * Math.max(0, curl);
+        d.pixels[j + 1] = 24 + 130 * v * (1 - Math.abs(curl) * 0.7);
+        d.pixels[j + 2] = 50 + 120 * v + 80 * Math.max(0, -curl);
+      }
+      d.tex.needsUpdate = true;
+      d.dotGeo.attributes.position.needsUpdate = true;
+      ctx.setMeter("force", d.force * 1000);
+      ctx.setMeter("re", d.speed * 0.001 * 11 / 0.01);
+    };
+    d.reset();
+  },
+
+  fixedUpdate(ctx) {
+    const d = ctx.data, f = d.fluid, steps = 4;
+    if (d.shape !== ctx.input("shape", 1) || d.speed !== ctx.input("speed", 100)) d.reset();
+    ctx.sim.fluid2DStep(f, { speed: d.speed * 0.001, viscosity: 0.01, steps: steps });
+    d.force += (f.forceX - d.force) * 0.02;
+    for (let i = 0; i < d.N; i++) {
+      const j = i * 3;
+      const x = Math.round(d.dots[j] / d.S + (d.W - 1) / 2), y = Math.round(d.dots[j + 2] / d.S + (d.H - 1) / 2);
+      const c = y * d.W + x;
+      if (x < 0 || x >= d.W - 1 || y < 1 || y >= d.H - 1 || f.solid[c]) { d.seed(i); continue; }
+      d.dots[j] += f.ux[c] * steps * d.S;
+      d.dots[j + 2] += f.uy[c] * steps * d.S;
+    }
+  },
+
+  update(ctx) { ctx.data.draw(); },
+  onInput(ctx) { ctx.data.reset(); },
+  onExperimentReset(ctx) { ctx.data.reset(); },
+  onStep(ctx) { ctx.data.reset(); },
+
+  tour: [
+    { id: "circle", title: "円柱のうしろ", text: "左から右へ流れています。円柱のうしろで流れがはがれ、しばらくすると上下交互に渦が生まれます。赤と青は回る向きの違いです。", inputs: { shape: 1, speed: 100 }, camera: { position: [0.3, 2.2, 2.0], target: [0, 0, 0.05] }, focus: [], duration: 22 },
+    { id: "slow", title: "ゆっくり流すと", text: "同じ円柱でも流れを遅くすると、交互の渦は育ちません。うしろに左右対称の静かな領域ができます。", inputs: { shape: 1, speed: 30 }, camera: { position: [0.3, 2.2, 2.0], target: [0, 0, 0.05] }, focus: [], duration: 16 },
+    { id: "wing", title: "流線形にすると", text: "うしろを細く伸ばすと、流れが物体に沿ってつながり、大きな渦ができにくくなります。押される力も円柱より小さくなります。", inputs: { shape: 2, speed: 100 }, camera: { position: [0.3, 2.2, 2.0], target: [0, 0, 0.05] }, focus: ["body"], duration: 16 },
+    { id: "plate", title: "板を立てると", text: "板の両端で流れが大きくはがれ、強い渦が続きます。幅はほぼ同じでも、押される力は三つの中で最も大きくなります。", inputs: { shape: 3, speed: 100 }, camera: { position: [0.3, 2.2, 2.0], target: [0, 0, 0.05] }, focus: ["body"], duration: 18 }
+  ]
+});
+</script>
+
 <!-- SAMPLE_CHUNKS_END -->
 
 <script>
@@ -11366,6 +11747,8 @@ const RUNTIME_SPEC_TEXT = [
     '・ctx.particles({ count, size, color, spawn:(p)=>{}, step:(p, dt)=>bool, additive, fade, parent }) → 汎用パーティクル（火花・泡・蒸気・熱・排気）。p は x,y,z,vx,vy,vz,life,age,r,g,b,a,seed。毎フレーム速度を自動加算した後に step を呼ぶ。step が false を返すと再生成',
     '・ctx.canvasTexture(width, height, (g2d, w, h)=>{}) → CanvasTexture（目盛り・銘板・模様・断面の色分け）',
     '・ctx.part(id, { object: obj または [obj,...], name, desc, labelAt:[x,y,z], anchor:[x,y,z], noSection }) → 部位登録。ラベル表示・タップ説明・ツアーの focus・ハイライトの対象。labelAt はモデル座標の固定位置（回転部品に推奨）、anchor は object のローカル座標（移動部品に追従）',
+    '・ctx.roundedBox(幅, 高さ, 奥行, 角の半径, material, { position, rotation, scale, parent, segments:2 }) → 角を丸めた箱。外形寸法は指定どおり。機械の筐体・台・ブロックなど角が見える箱に使う。1個約300三角形なので、小さな部品や多数の部品には従来の BoxGeometry を使う',
+    '・ctx.chamferExtrude([[x,y],...], 厚み, 面取り幅, material, { holes, center, axis, position, rotation, parent }) → 上下の縁を面取りした押し出し。輪郭と厚みは指定どおり。面取り幅は厚みの5〜15%程度で、最も細い部分の幅の3分の1以下にする',
     '・ctx.getPart(id) / ctx.clamp / ctx.lerp / ctx.smooth(t)',
     '・flow / particles の戻り値は .setActive(bool) で表示を切り替え可能',
     '■ 実験・計測API（任意。OMNIVOYAGER Phase 2）',
@@ -11391,7 +11774,7 @@ const RUNTIME_SPEC_TEXT = [
     '・理想単振り子の条件に合う場合はfixedUpdate内でctx.sim.pendulumStepを利用する。同じ時間区間の角度・角速度を別の積分処理で二重更新しない。積分結果をupdateで3D形状・表示・エフェクトへ反映する。',
     '・数値演算の状態はctx.dataなどモデル自身に保持する。初期化・リセット時は角度、角速度、経過時間、計測値などをモデル側で初期状態に戻す。WASM内部の状態に依存しない。',
     '・WASMの利用可否と演算エラー時のJavaScriptへの切り替えはランタイムが自動管理する。モデル側でWebAssemblyの検出・初期化・再試行・モード選択UIを実装しない。',
-    '・ctx.simが提供する専用演算はpendulumStep、heatStep、particlesStep、pumpFlow、rotorStep、massStepの6種類。制作対象と計算規模に応じてAIが適切な方法を選択する。利用者に演算方式を質問しない。',
+    '・ctx.simが提供する専用演算はpendulumStep、heatStep、particlesStep、pumpFlow、rotorStep、massStep、heatField、createFluid2D、fluid2DStepの9種類。制作対象と計算規模に応じてAIが適切な方法を選択する。利用者に演算方式を質問しない。',
     '・複数の演算を組み合わせてもよい。例えば駆動トルクから回転数を計算し、回転数からポンプ流量を求め、その流量でタンク内の物質収支を更新する。物理状態を一元管理し、表示だけを独立して動かさない。',
     '■ 二次元熱伝導演算 ctx.sim.heatStep',
     '・ctx.sim.heatStep(field, width, height, r) → 二次元熱伝導方程式を1ステップ積分し、fieldを直接更新する。戻り値はない。',
@@ -11446,6 +11829,22 @@ const RUNTIME_SPEC_TEXT = [
     '・複数の槽や設備を接続するときは上流の実流出量と下流の実流入量を一致させる。累計流入、累計流出、初期量、現在量から収支誤差を確認する。',
     '・化学反応を伴う場合は反応式と化学量論に基づいて生成・消費量を計算し、反応物の不足、質量保存、系外へ出るガスや副生成物を考慮する。massStep自体は反応速度を計算しない。',
     '・混合、希釈、貯槽、分離、製造工程の物質移動などに使用する。質量と体積を変換する場合は密度の仮定を明示する。',
+    '■ 異種材料の熱伝導 ctx.sim.heatField',
+    '・ctx.sim.heatField(field, width, height, { r, conductivity, source, fixed, cooling, ambient }) → 温度配列fieldを直接更新する。戻り値はない。fieldはFloat64Array(width*height)、3×3以上、合計24576格子以下。推奨は32×32〜96×96。',
+    '・外周は断熱。温度を保つ格子はfixed（Uint8Array、1で固定）で指定し、その温度はモデル側でfieldへ書く。温度固定の外周が必要なだけなら従来のheatStepを使う。',
+    '・rは基準材料の熱拡散率×時間÷格子間隔の二乗。conductivityは基準材料を1とした熱伝導率の比（0は断熱）。密度×比熱は全材料で同じとみなすので、差が大きい場合は近似であることを説明する。',
+    '・sourceは1回の呼び出しで各格子に加える温度上昇。coolingは1回あたりの放熱割合、ambientは周囲温度。安定条件を超えるrは内部で自動分割するため、モデル側で分割しない。分割が64回を超える条件はエラーになる。',
+    '・鋳型と鋳物、断熱材、異なる金属の接合、発熱部品の放熱など、材料の境目や断熱が理解の鍵になる教材に使う。',
+    '■ 二次元の流れ ctx.sim.createFluid2D / ctx.sim.fluid2DStep',
+    '・const fluid = ctx.sim.createFluid2D(width, height) をbuildで1回だけ呼び、ctx.dataに保持する。16×16以上、合計16384格子以下。スマホでは112×48程度を推奨する。',
+    '・障害物はfluid.solid[y*width+x]=1で指定する。solidを変更したら必ずfluid.reset()を呼ぶ。流れは左(x=0)から右へ進み、上下の端は一様な流れとする。',
+    '・fixedUpdateでctx.sim.fluid2DStep(fluid, { speed, viscosity, steps }) を呼ぶ。speedは0〜0.12、viscosityは0.01〜0.2、stepsは1〜12（推奨4）。いずれも格子単位。戻り値はない。',
+    '・結果はfluid.ux、fluid.uy、fluid.rho（各格子の速度と密度）、fluid.forceX、fluid.forceY（障害物が受ける力の相対値）。色はDataTexture、目印の粒は速度×stepsの移動で表す。立体の障害物は計算格子と同じ寸法・位置に置く。',
+    '・レイノルズ数はspeed×障害物の幅（格子数）÷viscosity。円柱ではおよそ47を超えると交互の渦が出る。現実の乱流・圧縮性・三次元の流れは再現しないので、教育用の近似と説明する。',
+    '・物体の形と抵抗、渦、流れのはがれが主題の教材に使う。配管の流れを見せるだけならctx.flowを使う。',
+    '■ 固定演算モデルの見せ方',
+    '・スロー再生では固定演算の回数が減るため、updateの回転や移動は「値＋速度×ctx.simulation.alpha×ctx.simulation.dt」で補間して滑らかに見せる。',
+    '・ツアーのinputsで物理状態が変わる教材は、onStepの開始時（index===0）と終了時（step===null）に状態を初期化し、ツアーの結果を利用者の実験に持ち越さない。',
     '■ 複合シミュレーションの設計',
     '・入力条件→物理演算→状態更新→可視化→計測表示の順序を守る。fixedUpdateで演算を行い、updateでは計算済みの値を3D形状、粒子、材質、メーターに反映する。',
     '・利用者が条件を変えて学べる場合は既存のctx.control、ctx.input、ctx.meter、ctx.setMeterを活用する。操作項目は原則1～3個、計測表示は2～4個に絞り、初期値だけでも正しく再生できるようにする。',
@@ -11505,6 +11904,8 @@ const AUTO_DESIGN_TEXT = [
     '【4. 対象別の推奨構成】',
     '・振り子、重力と周期の関係 → pendulumStep。減衰や外力を含む場合は適切な追加式を使う。',
     '・鋼板、鋳物、金型、熱板、壁、放熱体 → heatStep。二次元の均質材料と固定境界という前提が合う場合に採用する。',
+    '・断熱、発熱、異なる材料の境目が重要な熱の教材 → heatField。',
+    '・物体の形による流れの違い、渦、抵抗 → createFluid2Dとfluid2DStep。',
     '・落下、噴射、飛散、火花など多数の独立粒子 → particlesStep。経路を説明するだけの場合はctx.flowを使う。',
     '・遠心ポンプ、循環配管、弁抵抗 → pumpFlow。必要に応じてrotorStepと組み合わせる。',
     '・モーター、ファン、回転ドラム、フライホイール → rotorStep。負荷と慣性の影響を理解できる構成にする。',
@@ -11559,7 +11960,7 @@ const AI_SELF_CHECK_TEXT = [
     '1. defineModelの形式、括弧、変数、参照先、部位ID、tour.focus、入力ID、計測IDに不整合がない。',
     '2. 使用しているctx APIが仕様に存在し、引数の個数、順番、型、戻り値の扱いが正しい。',
     '3. pendulumStepは3引数、heatStepは4引数、particlesStepは5引数。これらは第1引数を直接更新し、戻り値はない。',
-    '4. pumpFlowは2引数、rotorStepは5引数、massStepは4引数。これらは数値を返すので、返された結果を実際に使用する。',
+    '4. pumpFlowは2引数、rotorStepは5引数、massStepは4引数。これらは数値を返すので、返された結果を実際に使用する。heatFieldは4引数、fluid2DStepは2引数で、第1引数を直接更新する。createFluid2Dは2引数で状態を返す。',
     '5. 固定時間刻みと描画更新で同じ物理状態を二重更新していない。速度倍率を重ねて適用していない。',
     '6. 入力の最小、初期、最大の各条件で、除算、平方根、格子安定条件、質量収支、回転方向を確認する。',
     '7. リセットで累積時間、蓄積量、回転状態、温度場、粒子状態、計測値など関連する状態が復元される。',
@@ -11592,6 +11993,7 @@ const QUALITY_TEXT = [
     '[AI実装時の厳守ルール（表示崩れ・エラー防止）]',
     '・ctx.extrude の第1引数には、3点以上の2次元座標配列 [[x,y],...] のみを使う。THREE.Shape は渡さない。',
     '・ctx.extrude ではオプションに必ず bevel:false を明示する。bevel:true や正の数値によるベベルは使わない。',
+    '・面取りや角の丸みは ctx.roundedBox と ctx.chamferExtrude で付ける。外観で目立つ筐体・フランジ・台・板には積極的に使い、角の立った箱だけで構成しない。',
     '・ctx.extrude で center:true を使う場合は、輪郭と穴を (0,0) 中心のローカル座標で定義し、配置位置は position で指定する。',
     '・複雑な輪郭などを THREE.ExtrudeGeometry で直接作る場合も、オプションに必ず bevelEnabled:false を明示する。省略や true 指定による過大なベベルを防ぐ。',
     '・外装で内部を完全に密閉しない。断面表示がオフの初期視点でも何の機械か一目で分かるシルエットにし、正面や点検窓・開口部から主要な内部部品が見える配置にする。',
@@ -12063,7 +12465,10 @@ const SIM_CALL_RULES = Object.freeze({
     particlesStep: ['state,ax,ay,az,dt', false],
     pumpFlow: ['head,resistance', true],
     rotorStep: ['omega,torque,inertia,drag,dt', true],
-    massStep: ['mass,incoming,outgoing,dt', true]
+    massStep: ['mass,incoming,outgoing,dt', true],
+    heatField: ['field,width,height,options', false],
+    createFluid2D: ['width,height', true],
+    fluid2DStep: ['fluid,options', false]
 });
 
 function inspectSimCalls(code) {
@@ -12465,7 +12870,41 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
     ].filter(Boolean).join('\n\n');
 }
 
+// 見た目や文言だけの修正では、使っていない演算の仕様を省いて依頼文を短くする。
+// 判断できない依頼では従来どおり全文を付ける。
+const LIGHT_EDIT_WORDS = /色|材質|質感|光沢|明る|暗く|露出|カメラ|視点|アングル|ラベル|文言|文章|説明文|誤字|タイトル|音量/;
+const FULL_EDIT_WORDS = /演算|物理|計算|シミュ|実験|条件|流|温度|熱|圧力|回転|速|動|粒子|エフェクト|エラー|診断|不具合|品質|リアル|最高|追加|全体|性能|軽|仕組み|内部|構造|形/;
+const SPEC_SECTION_USES = Object.freeze([
+    ['■ 実験・計測API', /\bctx\.(?:control|meter|input|setMeter)\b|\bfixedUpdate\b/],
+    ['■ 内蔵数値演算エンジン', /\bctx\.sim\b/],
+    ['■ 二次元熱伝導演算', /\bheatStep\b/],
+    ['■ 大量粒子演算', /\bparticlesStep\b/],
+    ['■ 演算方式の自動選択', /\bctx\.sim\b/],
+    ['■ ポンプ・配管', /\bpumpFlow\b/],
+    ['■ 回転機械演算', /\brotorStep\b/],
+    ['■ 物質収支演算', /\bmassStep\b/],
+    ['■ 異種材料の熱伝導', /\bheatField\b/],
+    ['■ 二次元の流れ', /\bfluid2DStep\b/],
+    ['■ 固定演算モデルの見せ方', /\bfixedUpdate\b/],
+    ['■ 複合シミュレーション', /\bctx\.sim\b/]
+]);
+
+function isLightEdit(instruction) {
+    const text = String(instruction || '').trim();
+    return Boolean(text) && text.length <= 200 && LIGHT_EDIT_WORDS.test(text) && !FULL_EDIT_WORDS.test(text);
+}
+
+function buildLightSpecText(code) {
+    return RUNTIME_SPEC_TEXT.split(/\n(?=■ )/).map(section => {
+        const rule = SPEC_SECTION_USES.find(item => section.startsWith(item[0]));
+        if (!rule || rule[1].test(code)) return section;
+        // 演算の節に含まれる共通の決まり（断面と音読）は残す。
+        return section.split('\n').filter(line => /^・(?:粒子は既定で|音読がON)/.test(line)).join('\n');
+    }).filter(Boolean).join('\n');
+}
+
 function buildModifyPrompt(instruction, code, mode) {
+    const light = isLightEdit(instruction);
     return [
         'あなたは3D技術イラストレーター兼シミュレーションエンジニアです。OMNIVOYAGER のモデルコードを修正し、修正パッチを出力してください。',
         '[修正内容]\n' + (instruction.trim() || '全体の品質を一段階引き上げてください。'),
@@ -12477,10 +12916,10 @@ function buildModifyPrompt(instruction, code, mode) {
             '・自然な言葉による依頼から、造形、材質、描画、動作原理、数値計算、実験機能、解説のどこを修正すべきか自動判断する。',
             '・演算方式の変更が必要な場合も、利用者にJavaScriptやC++などの選択を求めず、既存コードとの互換性を保つ。'
         ].join('\n'),
-        AUTO_DESIGN_TEXT,
+        ...(light ? [] : [AUTO_DESIGN_TEXT]),
         QUALITY_TEXT,
         ...getAudienceTexts(code),
-        RUNTIME_SPEC_TEXT,
+        light ? buildLightSpecText(code) : RUNTIME_SPEC_TEXT,
         AI_SELF_CHECK_TEXT,
         buildPatchOutputText(),
         buildCodeSection(code, mode)
@@ -14589,6 +15028,8 @@ const SAMPLE_MODELS = Object.freeze([
     { id: 'process-mixing', icon: '⚗️', name: '完全混合槽｜物質収支', desc: '流入濃度・入替流量を変えて溶質の蓄積と希釈を確認する（実験機能・物質収支演算）', parts: ['sim-sample-process-mixing'] },
     { id: 'gigacast', icon: '🏭', name: 'ギガキャスト', desc: '超大型ダイカストマシンの鋳造サイクルと、86部品を1部品にまとめる考え方（音読・効果音つき）', parts: ['sim-sample-gigacast-1', 'sim-sample-gigacast-2', 'sim-sample-gigacast-3'] },
     { id: 'sewer', icon: '🚽', name: 'げすいどうの ひみつ', desc: 'トイレの水が しょりじょうで きれいになり、かわへ かえるまで（こども向け・音読・効果音つき）', parts: ['sim-sample-sewer-1'] },
+    { id: 'heat', icon: '🔥', name: '熱の伝わり方｜材料で変わる速さ', desc: '銅板の途中の材料を変え、熱の伝わる速さを温度の色で比べる（実験機能・熱伝導演算）', parts: ['sim-sample-heat'] },
+    { id: 'fluid', icon: '🌊', name: '流れと形｜うしろにできる渦', desc: '円柱・流線形・板を流れに置き、渦と押される力を比べる（実験機能・流体演算）', parts: ['sim-sample-fluid'] },
     { id: 'pendulum', icon: '🧪', name: '振り子の科学｜周期と重力', desc: '長さ・重力・振れ角を変えて、周期と速さを実験する（実験機能・固定時間刻み対応）', parts: ['sim-sample-pendulum'] }
 ]);
 
