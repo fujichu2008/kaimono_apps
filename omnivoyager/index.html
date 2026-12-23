@@ -1507,6 +1507,9 @@
     '#s-landing.demo .land-inner button{pointer-events:auto;}',
     '#s-landDots{display:none;position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:3;gap:4px;padding:4px 6px;border-radius:999px;background:rgba(10,14,22,.5);}',
     '#s-landing.demo #s-landDots{display:flex;}',
+    '#s-landHint{display:none;position:absolute;left:50%;top:46px;transform:translateX(-50%);z-index:3;padding:5px 12px;border-radius:999px;background:rgba(10,14,22,.6);color:#dff2ff;font-size:11px;font-weight:700;line-height:1.5;white-space:nowrap;pointer-events:none;transition:opacity .5s;}',
+    '#s-landing.demo #s-landHint{display:block;}',
+    '#s-landHint.gone{opacity:0;}',
     '.ld{width:18px;height:18px;display:flex;align-items:center;justify-content:center;cursor:pointer;}',
     '.ld::after{content:"";width:8px;height:8px;border-radius:4px;background:rgba(223,242,255,.28);transition:width .35s,background .35s;}',
     '.ld.on{width:30px;}',
@@ -1518,6 +1521,7 @@
     'body.sim-in-app:not(.tour-cinematic) #s-info{top:calc(118px + env(safe-area-inset-top));}',
     'body.sim-in-app:not(.tour-cinematic) #s-tools{top:calc(72px + env(safe-area-inset-top));max-height:calc(100% - 88px - env(safe-area-inset-top));}',
     'body.sim-in-app #s-landing.demo #s-landDots{top:calc(72px + env(safe-area-inset-top));}',
+    'body.sim-in-app #s-landing.demo #s-landHint{top:calc(108px + env(safe-area-inset-top));}',
     '#s-tools{right:16px;top:44px;max-height:calc(100% - 60px);gap:4px;padding:5px;border:1px solid #414951;border-radius:12px;background:rgba(24,28,34,.94);}',
     '#s-tools .tb{box-sizing:border-box;width:100px;min-height:35px;flex-shrink:0;flex-direction:row;justify-content:flex-start;gap:9px;padding:0 9px;border-radius:7px;border-color:transparent;background:transparent;backdrop-filter:none;font-size:12px;}',
     '#s-tools .tb .i{width:20px;text-align:center;font-size:15px;}',
@@ -1552,7 +1556,7 @@
   ].join('');
 
   var LANDING_HTML = [
-    '<div id="s-landing"><div id="s-landStage"></div><div id="s-landDots"></div><div class="orbitline o1"><i></i></div><div class="orbitline o2"><i></i></div><div class="orbitline o3"><i></i></div>',
+    '<div id="s-landing"><div id="s-landStage"></div><div id="s-landDots"></div><div id="s-landHint">👆 回す ・ 🤏 拡大 ・ タップで選ぶ</div><div class="orbitline o1"><i></i></div><div class="orbitline o2"><i></i></div><div class="orbitline o3"><i></i></div>',
     '<div class="land-inner"><h1>OmniVoyager<span>Explore Everything. Understand How It Works.</span></h1><p>言葉にするだけで、<br>仕組みが動く3Dモデルに。</p>',
     '<button type="button" data-act="land-sample">▶ サンプルを見る</button>',
     '<button type="button" class="sub" data-act="land-prompt">🤖 AI指示でつくる</button></div></div>',
@@ -1605,6 +1609,8 @@
     maxFrameTime: 0.25,
     maxAccumulator: 0.5,
     maxSubSteps: 30,
+    fixedBudgetMs: 10,
+    slowReportTime: 3,
     meterInterval: 125
   });
 
@@ -1634,7 +1640,9 @@
     time: 0,
     alpha: 0,
     dropped: 0,
-    skipNext: false
+    skipNext: false,
+    slowTime: 0,
+    slowReported: false
   };
 
   function expWarning(message) {
@@ -2074,6 +2082,8 @@
     f.accumulator = pending;
     var count = 0;
     var h = f.step;
+    var startedAt = performance.now();
+    var overBudget = false;
 
     while (f.accumulator + 1e-10 >= h && count < EXP_LIMITS.maxSubSteps) {
       f.accumulator = Math.max(0, f.accumulator - h);
@@ -2088,6 +2098,23 @@
         reportError('fixedUpdate() 実行エラー: ' + errText(e));
         break;
       }
+      // 計算時間の予算を超えたら、残りの追いつき計算を捨てて操作性を保つ。
+      if (f.accumulator + 1e-10 >= h && performance.now() - startedAt > EXP_LIMITS.fixedBudgetMs) {
+        var skipped = Math.floor((f.accumulator + 1e-10) / h) * h;
+        f.dropped += skipped;
+        f.accumulator = Math.max(0, f.accumulator - skipped);
+        overBudget = true;
+        break;
+      }
+    }
+
+    // 一時的な遅れは無視し、遅れが続いたときだけ1回診断へ出す。
+    var frameTime = Math.min(raw, EXP_LIMITS.maxFrameTime);
+    f.slowTime = Math.max(0, f.slowTime + (overBudget ? frameTime : -frameTime));
+    if (!f.slowReported && f.slowTime >= EXP_LIMITS.slowReportTime) {
+      f.slowReported = true;
+      console.warn('[OmniVoyager] 計算が重いため実時間より遅く進んでいます');
+      post('diagnostics', { diagnostics: collectDiagnostics(diagMeshCount) });
     }
 
     f.alpha = clamp(f.accumulator / h, 0, 1);
@@ -2356,30 +2383,138 @@
   }
 
   // 二次元の流れ（格子ボルツマン法 D2Q9）。左から右へ流れ、solidの格子を障害物として扱う。
+  // 分布は方向ごとに n 個ずつ並べる（f[方向*n + 格子]）。C++側が4格子ずつまとめて計算できる並び。
   var LBM_CX = [0, 1, 0, -1, 0, 1, -1, -1, 1];
   var LBM_CY = [0, 0, 1, 0, -1, 1, 1, -1, -1];
   var LBM_W = [4 / 9, 1 / 9, 1 / 9, 1 / 9, 1 / 9, 1 / 36, 1 / 36, 1 / 36, 1 / 36];
+  var LBM_OPP = [0, 3, 4, 1, 2, 7, 8, 5, 6];
 
-  function createFluid2D(w, h) {
-    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 16 || h < 16 || w * h > 16384)
-      throw Error('ctx.sim.createFluid2D: 幅と高さは16以上、合計16384格子以下にしてください');
-    var n = w * h;
+  /*
+    流れ計算の内蔵WASM（SIMD使用）と同じ計算のC++ソース（lbm.cpp）
+
+    typedef float V __attribute__((vector_size(16), aligned(4), may_alias));
+    #define L(p) (*(const V*)(p))
+    #define S(p) (*(V*)(p))
+    extern "C" void lbm(int w,int h,const float*f,float*g,float*u,float om){
+      const int n=w*h;
+      const float ke=1-om, k9=om/9;
+      for(int y=1;y<h-1;y++) for(int x=1;;){
+        const int i=y*w+x;
+        const V f0=L(f+i), f1=L(f+n+i-1), f2=L(f+2*n+i-w), f3=L(f+3*n+i+1), f4=L(f+4*n+i+w),
+          f5=L(f+5*n+i-w-1), f6=L(f+6*n+i-w+1), f7=L(f+7*n+i+w+1), f8=L(f+8*n+i+w-1);
+        const V r=f0+f1+f2+f3+f4+f5+f6+f7+f8;
+        const V vx=(f1+f5+f8-f3-f6-f7)/r, vy=(f2+f5+f6-f4-f7-f8)/r;
+        S(u+i)=vx; S(u+n+i)=vy; S(u+2*n+i)=r;
+        const V b=1-1.5f*(vx*vx+vy*vy), p=3*vx, q=3*vy, c=p+q, d=q-p, ra=k9*r, rd=ra*0.25f;
+        const V bp=b+0.5f*p*p, bq=b+0.5f*q*q, bc=b+0.5f*c*c, bd=b+0.5f*d*d;
+        S(g+i)=ke*f0+4*ra*b;
+        S(g+n+i)=ke*f1+ra*(bp+p);   S(g+3*n+i)=ke*f3+ra*(bp-p);
+        S(g+2*n+i)=ke*f2+ra*(bq+q); S(g+4*n+i)=ke*f4+ra*(bq-q);
+        S(g+5*n+i)=ke*f5+rd*(bc+c); S(g+7*n+i)=ke*f7+rd*(bc-c);
+        S(g+6*n+i)=ke*f6+rd*(bd+d); S(g+8*n+i)=ke*f8+rd*(bd-d);
+        if(x==w-5) break;
+        x = x+4<w-5 ? x+4 : w-5;
+      }
+    }
+
+    内蔵データは、このソースと同じ計算をLLVM 20の中間コードで書き、simd128を有効にして生成した。
+    作り直すときは積和演算の自動合成を無効にし（-ffp-contract=off）、メモリは e.m として読み込む形にする。
+  */
+
+  // 初回だけWASMを読み込み、小さな格子でJS版と同じ値になるか確かめる。使えない端末ではJSで計算する。
+  var lbmModule;
+  function getLbmModule() {
+    if (lbmModule !== undefined) return lbmModule;
+    lbmModule = null;
+    try {
+      if (typeof WebAssembly === 'undefined' || typeof atob !== 'function') return null;
+      var raw = atob('AGFzbQEAAAABCgFgBn9/f39/fQACCAEBZQFtAgAAAwIBAAcHAQNsYm0AAAqwCAGtCBICfwJ+AnsIfgZ/AXsCfwF7An8BewF/AXsBfwF7AX8CewF/B3sgAUF+aiEGIABBe2ohB0EAIABrrCEIIAEgAGwiAawhCSAFQwAAEEGV/RMhCkMAAIA/IAWT/RMhCyABQQN0rCEMIAFBB2ysIQ0gAUEGbKwhDiABQQVsrCEPIAFBAnSsIRAgAUEDbKwhESABQQF0rCESIACsIRNBASEUA0AgFCAAbCEVQQEhFgJAA0AgBCAWIBVqQQJ0IhdqIhggAiAXaiIBIAmnQQJ0IhlqQXxq/QACACIaIAEgD6dBAnQiG2ogCKdBAnQiHGpBfGr9AAIAIh395AEgASAMp0ECdCIeaiATp0ECdCIfakF8av0AAgAiIP3kASABIBGnQQJ0IiFqQQRq/QACACIi/eUBIAEgDqdBAnQiI2ogHGpBBGr9AAIAIiT95QEgASANp0ECdCIlaiAfakEEav0AAgAiJv3lASAB/QACACInIBr95AEgASASp0ECdCIoaiAcav0AAgAiKf3kASAi/eQBIAEgEKdBAnQiHGogH2r9AAIAIir95AEgHf3kASAk/eQBICb95AEgIP3kASIr/ecBIiz9CwIAIBggGWogJCApIB395AH95AEgKv3lASAm/eUBICD95QEgK/3nASIt/QsCACAYIChqICv9CwIAIAMgF2oiASALICf95gEgCiAr/eYBIiv9DAAAgEAAAIBAAACAQAAAgED95gEgLSAt/eYBICwgLP3mAf3kAf0MAADAvwAAwL8AAMC/AADAv/3mAf0MAACAPwAAgD8AAIA/AACAP/3kASIn/eYB/eQB/QsCACABIBlqIAsgGv3mASArICz9DAAAQEAAAEBAAABAQAAAQEAiLv3mASIsICwgLP0MAAAAPwAAAD8AAAA/AAAAPyIa/eYB/eYBICf95AEiL/3kAf3mAf3kAf0LAgAgASAhaiALICL95gEgKyAvICz95QH95gH95AH9CwIAIAEgKGogCyAp/eYBICsgLSAu/eYBIi0gLSAtIBr95gH95gEgJ/3kASIi/eQB/eYB/eQB/QsCACABIBxqIAsgKv3mASArICIgLf3lAf3mAf3kAf0LAgAgASAbaiALIB395gEgK/0MAACAPgAAgD4AAIA+AACAPv3mASIrIC0gLP3kASIdICcgHSAdIBr95gH95gH95AEiIv3kAf3mAf3kAf0LAgAgASAlaiALICb95gEgKyAiIB395QH95gH95AH9CwIAIAEgI2ogCyAk/eYBICsgLSAs/eUBIiwgJyAsICwgGv3mAf3mAf3kASIt/eQB/eYB/eQB/QsCACABIB5qIAsgIP3mASArIC0gLP3lAf3mAf3kAf0LAgAgFiAHRg0BIBZBBGoiASAHIAEgB0gbIRYMAAsLIBQgBkchASAUQQFqIRQgAQ0ACws=');
+      var module = new WebAssembly.Module(Uint8Array.from(raw, function (c) { return c.charCodeAt(0); }));
+      var a = makeFluid(17, 16, module), b = makeFluid(17, 16, null), n = 17 * 16, i;
+      for (i = 0; i < n * 9; i++) a.f[i] = b.f[i] = LBM_W[Math.floor(i / n)] * (1 + 0.05 * Math.sin(i * 1.7));
+      a.kernel(17, 16, a.f.byteOffset, a.g.byteOffset, a.ux.byteOffset, 1.8);
+      lbmBulk(b, 1.8);
+      for (i = 0; i < n * 9; i++) if (!(Math.abs(a.g[i] - b.g[i]) < 1e-5)) throw Error('lbm');
+      for (i = 0; i < n; i++) if (!(Math.abs(a.ux[i] - b.ux[i]) < 1e-5)) throw Error('lbm');
+      lbmModule = module;
+    } catch (err) {
+      console.warn('[OmniVoyager] 流れの計算をJSで行います。', err);
+    }
+    return lbmModule;
+  }
+
+  // 配列はWASMのメモリ上に置き、JSとC++が同じ値を直接読み書きする（毎回のコピーをなくす）。
+  function makeFluid(w, h, module) {
+    var n = w * h, bytes = n * 86, buffer, kernel = null;
+    if (module) {
+      var memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / 65536) });
+      kernel = new WebAssembly.Instance(module, { e: { m: memory } }).exports.lbm;
+      buffer = memory.buffer;
+    } else {
+      buffer = new ArrayBuffer(bytes);
+    }
     var fluid = {
-      width: w, height: h, solid: new Uint8Array(n), near: new Uint8Array(n),
-      ux: new Float32Array(n), uy: new Float32Array(n), rho: new Float32Array(n),
-      forceX: 0, forceY: 0, ready: false,
-      f: new Float64Array(n * 9), g: new Float64Array(n * 9),
+      width: w, height: h, solid: new Uint8Array(buffer, n * 84, n), near: new Uint8Array(buffer, n * 85, n),
+      ux: new Float32Array(buffer, n * 72, n), uy: new Float32Array(buffer, n * 76, n), rho: new Float32Array(buffer, n * 80, n),
+      forceX: 0, forceY: 0, ready: false, kernel: kernel, solidCells: [], nearCells: [],
+      f: new Float32Array(buffer, 0, n * 9), g: new Float32Array(buffer, n * 36, n * 9),
       reset: function () { fluid.ready = false; fluid.forceX = fluid.forceY = 0; }
     };
     return fluid;
   }
 
-  function lbmEquilibrium(f, i, rho, ux, uy) {
-    var uu = 1.5 * (ux * ux + uy * uy);
+  function createFluid2D(w, h) {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 16 || h < 16 || w * h > 16384)
+      throw Error('ctx.sim.createFluid2D: 幅と高さは16以上、合計16384格子以下にしてください');
+    var module = getLbmModule();
+    try { return makeFluid(w, h, module); }
+    catch (err) { return makeFluid(w, h, null); }
+  }
+
+  function lbmEquilibrium(fluid, f, i, rho, ux, uy) {
+    var n = fluid.width * fluid.height, uu = 1.5 * (ux * ux + uy * uy);
+    fluid.ux[i] = ux; fluid.uy[i] = uy; fluid.rho[i] = rho;
     for (var k = 0; k < 9; k++) {
       var cu = 3 * (LBM_CX[k] * ux + LBM_CY[k] * uy);
-      f[i * 9 + k] = LBM_W[k] * rho * (1 + cu + 0.5 * cu * cu - uu);
+      f[k * n + i] = LBM_W[k] * rho * (1 + cu + 0.5 * cu * cu - uu);
     }
+  }
+
+  // 1格子の計算。bounce が true のときは、障害物に面した向きを跳ね返し、受けた力を加える。
+  function lbmCell(fluid, i, omega, bounce) {
+    var w = fluid.width, n = w * fluid.height, f = fluid.f, g = fluid.g;
+    var f0 = f[i], f1 = f[n + i - 1], f2 = f[2 * n + i - w], f3 = f[3 * n + i + 1], f4 = f[4 * n + i + w];
+    var f5 = f[5 * n + i - w - 1], f6 = f[6 * n + i - w + 1], f7 = f[7 * n + i + w + 1], f8 = f[8 * n + i + w - 1];
+    if (bounce) {
+      var v = [f0, f1, f2, f3, f4, f5, f6, f7, f8];
+      for (var k = 1; k < 9; k++) {
+        if (!fluid.solid[i - LBM_CX[k] - LBM_CY[k] * w]) continue;
+        v[k] = f[LBM_OPP[k] * n + i];
+        fluid.forceX -= 2 * LBM_CX[k] * v[k];
+        fluid.forceY -= 2 * LBM_CY[k] * v[k];
+      }
+      f1 = v[1]; f2 = v[2]; f3 = v[3]; f4 = v[4]; f5 = v[5]; f6 = v[6]; f7 = v[7]; f8 = v[8];
+    }
+    var rho = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8;
+    var vx = (f1 + f5 + f8 - f3 - f6 - f7) / rho, vy = (f2 + f5 + f6 - f4 - f7 - f8) / rho;
+    fluid.ux[i] = vx; fluid.uy[i] = vy; fluid.rho[i] = rho;
+    var base = 1 - 1.5 * (vx * vx + vy * vy), a = 3 * vx, b = 3 * vy, c = a + b, d = b - a;
+    var ra = omega * rho / 9, rd = ra * 0.25, keep = 1 - omega;
+    g[i] = keep * f0 + 4 * ra * base;
+    g[n + i] = keep * f1 + ra * (base + a + 0.5 * a * a);
+    g[2 * n + i] = keep * f2 + ra * (base + b + 0.5 * b * b);
+    g[3 * n + i] = keep * f3 + ra * (base - a + 0.5 * a * a);
+    g[4 * n + i] = keep * f4 + ra * (base - b + 0.5 * b * b);
+    g[5 * n + i] = keep * f5 + rd * (base + c + 0.5 * c * c);
+    g[6 * n + i] = keep * f6 + rd * (base + d + 0.5 * d * d);
+    g[7 * n + i] = keep * f7 + rd * (base - c + 0.5 * c * c);
+    g[8 * n + i] = keep * f8 + rd * (base - d + 0.5 * d * d);
+  }
+
+  // 内側の格子をまとめて計算する。WASMが使えないときのJS版。
+  function lbmBulk(fluid, omega) {
+    var w = fluid.width, h = fluid.height;
+    for (var y = 1; y < h - 1; y++) for (var x = 1; x < w - 1; x++) lbmCell(fluid, y * w + x, omega, false);
   }
 
   function fluid2DStep(fluid, options) {
@@ -2391,78 +2526,46 @@
         !Number.isInteger(steps) || steps < 1 || steps > 12)
       throw Error('ctx.sim.fluid2DStep: speedは0〜0.12、viscosityは0.01〜0.2、stepsは1〜12にしてください');
     var w = fluid.width, h = fluid.height, n = w * h, solid = fluid.solid, near = fluid.near;
-    var ux = fluid.ux, uy = fluid.uy, density = fluid.rho;
     var omega = 1 / (3 * nu + 0.5), i, k, x, y;
     if (!fluid.ready) {
       // 対称なままだと渦が始まりにくいため、ごく小さな乱れを入れる。
+      fluid.solidCells = []; fluid.nearCells = [];
       for (i = 0; i < n; i++) {
-        ux[i] = solid[i] ? 0 : u0;
-        uy[i] = solid[i] ? 0 : u0 * 0.05 * Math.sin((i % w) * 0.21);
-        density[i] = 1;
-        lbmEquilibrium(fluid.f, i, 1, ux[i], uy[i]);
         near[i] = 0;
+        if (solid[i]) fluid.solidCells.push(i);
+        lbmEquilibrium(fluid, fluid.f, i, 1, solid[i] ? 0 : u0, solid[i] ? 0 : u0 * 0.05 * Math.sin((i % w) * 0.21));
       }
       // 障害物に接する格子だけ、壁での跳ね返りを計算する。
-      for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) for (k = 1; k < 9; k++) {
-        if (solid[(y + LBM_CY[k]) * w + x + LBM_CX[k]]) near[y * w + x] = 1;
+      for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) {
+        i = y * w + x;
+        for (k = 1; k < 9; k++) if (solid[i + LBM_CY[k] * w + LBM_CX[k]]) near[i] = 1;
+        if (near[i] && !solid[i]) fluid.nearCells.push(i);
       }
       fluid.ready = true;
     }
     for (var s = 0; s < steps; s++) {
-      var f = fluid.f, g = fluid.g, fx = 0, fy = 0;
-      for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-          i = y * w + x;
-          var o9 = i * 9;
-          if (solid[i]) {
-            ux[i] = uy[i] = 0; density[i] = 1;
-            lbmEquilibrium(g, i, 1, 0, 0);
-            continue;
-          }
-          if (x === 0 || y === 0 || y === h - 1) {
-            ux[i] = u0; uy[i] = 0; density[i] = 1;
-            lbmEquilibrium(g, i, 1, u0, 0);
-            continue;
-          }
-          if (x === w - 1) {
-            // 右端は一つ手前の状態を写し、流れをそのまま外へ出す。
-            for (k = 0; k < 9; k++) g[o9 + k] = g[o9 - 9 + k];
-            ux[i] = ux[i - 1]; uy[i] = uy[i - 1]; density[i] = density[i - 1];
-            continue;
-          }
-          var p = o9 - w * 9, q = o9 + w * 9;
-          var f0 = f[o9], f1 = f[o9 - 8], f2 = f[p + 2], f3 = f[o9 + 12], f4 = f[q + 4];
-          var f5 = f[p - 4], f6 = f[p + 15], f7 = f[q + 16], f8 = f[q - 1];
-          if (near[i]) {
-            if (solid[i - 1]) { f1 = f[o9 + 3]; fx -= 2 * f1; }
-            if (solid[i - w]) { f2 = f[o9 + 4]; fy -= 2 * f2; }
-            if (solid[i + 1]) { f3 = f[o9 + 1]; fx += 2 * f3; }
-            if (solid[i + w]) { f4 = f[o9 + 2]; fy += 2 * f4; }
-            if (solid[i - w - 1]) { f5 = f[o9 + 7]; fx -= 2 * f5; fy -= 2 * f5; }
-            if (solid[i - w + 1]) { f6 = f[o9 + 8]; fx += 2 * f6; fy -= 2 * f6; }
-            if (solid[i + w + 1]) { f7 = f[o9 + 5]; fx += 2 * f7; fy += 2 * f7; }
-            if (solid[i + w - 1]) { f8 = f[o9 + 6]; fx -= 2 * f8; fy += 2 * f8; }
-          }
-          var rho = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8;
-          var vx = (f1 + f5 + f8 - f3 - f6 - f7) / rho, vy = (f2 + f5 + f6 - f4 - f7 - f8) / rho;
-          ux[i] = vx; uy[i] = vy; density[i] = rho;
-          var base = 1 - 1.5 * (vx * vx + vy * vy), a = 3 * vx, b = 3 * vy, c = a + b, d = b - a;
-          var ra = omega * rho / 9, rd = ra * 0.25, keep = 1 - omega;
-          g[o9] = keep * f0 + 4 * ra * base;
-          g[o9 + 1] = keep * f1 + ra * (base + a + 0.5 * a * a);
-          g[o9 + 2] = keep * f2 + ra * (base + b + 0.5 * b * b);
-          g[o9 + 3] = keep * f3 + ra * (base - a + 0.5 * a * a);
-          g[o9 + 4] = keep * f4 + ra * (base - b + 0.5 * b * b);
-          g[o9 + 5] = keep * f5 + rd * (base + c + 0.5 * c * c);
-          g[o9 + 6] = keep * f6 + rd * (base + d + 0.5 * d * d);
-          g[o9 + 7] = keep * f7 + rd * (base - c + 0.5 * c * c);
-          g[o9 + 8] = keep * f8 + rd * (base - d + 0.5 * d * d);
-        }
+      var g = fluid.g;
+      fluid.forceX = fluid.forceY = 0;
+      if (fluid.kernel) fluid.kernel(w, h, fluid.f.byteOffset, g.byteOffset, fluid.ux.byteOffset, omega);
+      else lbmBulk(fluid, omega);
+      // まとめて計算したあと、障害物とその周り、外周だけを正しい値に置き換える。
+      for (i = 0; i < fluid.nearCells.length; i++) lbmCell(fluid, fluid.nearCells[i], omega, true);
+      for (x = 0; x < w; x++) {
+        lbmEquilibrium(fluid, g, x, 1, u0, 0);
+        lbmEquilibrium(fluid, g, n - w + x, 1, u0, 0);
       }
-      fluid.f = g; fluid.g = f;
-      fluid.forceX = fx; fluid.forceY = fy;
+      for (y = 1; y < h - 1; y++) lbmEquilibrium(fluid, g, y * w, 1, u0, 0);
+      for (i = 0; i < fluid.solidCells.length; i++) lbmEquilibrium(fluid, g, fluid.solidCells[i], 1, 0, 0);
+      // 右端は一つ手前の状態を写し、流れをそのまま外へ出す。
+      for (y = 1; y < h - 1; y++) {
+        i = y * w + w - 1;
+        if (solid[i]) continue;
+        for (k = 0; k < 9; k++) g[k * n + i] = g[k * n + i - 1];
+        fluid.ux[i] = fluid.ux[i - 1]; fluid.uy[i] = fluid.uy[i - 1]; fluid.rho[i] = fluid.rho[i - 1];
+      }
+      fluid.g = fluid.f; fluid.f = g;
     }
-    if (!Number.isFinite(fluid.forceX + fluid.forceY) || !batchFinite(ux, n)) {
+    if (!Number.isFinite(fluid.forceX + fluid.forceY) || !batchFinite(fluid.ux, n)) {
       fluid.reset();
       throw Error('ctx.sim.fluid2DStep: 流れの計算が発散しました。speedを下げるかviscosityを上げてください');
     }
@@ -3125,6 +3228,32 @@
     renderer.localClippingEnabled = false;
     renderer.setClearColor(0x000000, 0);
     els.stage.appendChild(renderer.domElement);
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+  }
+
+  // 端末の都合で描画が失われたとき。モデルのエラーとは区別して親画面へ知らせる。
+  var contextLost = false;
+  function onContextLost(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    if (contextLost) return;
+    contextLost = true;
+    // 描画が止まったまま音だけが続かないようにする。
+    bgm.resumeOnShow = false;
+    stopBgm();
+    cancelSpeech();
+    sfx.loops.slice().forEach(stopLoop);
+    if (TOKEN) {
+      showBanner('3D表示が中断されました。自動で戻らないときは「⋯ その他」の「↻ 再読み込み」を押してください。');
+      post('context_lost');
+      return;
+    }
+    showBanner('3D表示が中断されました。再読み込みすると、もう一度表示できます。');
+    if (!els.banner) return;
+    var reload = document.createElement('button');
+    reload.type = 'button';
+    reload.textContent = '↻ 再読み込み';
+    reload.addEventListener('click', function () { window.location.reload(); });
+    els.banner.appendChild(reload);
   }
 
   function preferredShadowSize() {
@@ -3365,8 +3494,9 @@
       orbit.phi = lerp(f.from.ph, f.to.ph, e);
       if (k >= 1) orbit.fly = null;
     } else if (!orbit.dragging) {
-      orbit.theta += orbit.vTheta;
-      orbit.phi += orbit.vPhi;
+      // vTheta・vPhi は1/60秒あたりの回転量。画面の更新頻度に左右されないようdtで換算する。
+      orbit.theta += orbit.vTheta * dt * 60;
+      orbit.phi += orbit.vPhi * dt * 60;
       var decay = Math.pow(0.03, dt);
       orbit.vTheta *= decay; orbit.vPhi *= decay;
       if (!state.tourActive && performance.now() - orbit.lastInteract > 9000) orbit.theta += dt * 0.12;
@@ -3379,6 +3509,15 @@
     var cv = renderer.domElement;
     var pointers = new Map(), tap = null, lastTap = 0, pinch = null;
     var panRight = new V3(), panUp = new V3();
+    var lastMoveAt = 0, panning = false;
+    function panBy(dx, dy) {
+      var scale = 2 * orbit.radius * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, viewH);
+      panRight.setFromMatrixColumn(camera.matrix, 0);
+      panUp.setFromMatrixColumn(camera.matrix, 1);
+      orbit.target.addScaledVector(panRight, -dx * scale);
+      orbit.target.addScaledVector(panUp, dy * scale);
+    }
+    cv.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     function markInteract() { orbit.lastInteract = performance.now(); orbit.fly = null; }
     function pinchState() {
       var arr = Array.from(pointers.values());
@@ -3391,7 +3530,12 @@
       markInteract();
       orbit.dragging = true;
       orbit.vTheta = orbit.vPhi = 0;
-      if (pointers.size === 1) tap = { x: e.clientX, y: e.clientY, t: performance.now(), moved: false };
+      lastMoveAt = e.timeStamp;
+      // マウスの右ドラッグとShift+左ドラッグは平行移動にする。
+      panning = pointers.size === 1 && e.pointerType === 'mouse' &&
+        (e.button === 2 || (e.button === 0 && e.shiftKey));
+      if (panning) tap = null;
+      else if (pointers.size === 1) tap = { x: e.clientX, y: e.clientY, t: performance.now(), moved: false };
       else { tap = null; pinch = pinchState(); }
     });
     cv.addEventListener('pointermove', function (e) {
@@ -3402,24 +3546,32 @@
       markInteract();
       document.body.classList.add('orbiting');
       if (tap && (Math.abs(e.clientX - tap.x) > 6 || Math.abs(e.clientY - tap.y) > 6)) tap.moved = true;
-      if (pointers.size === 1) {
-        orbit.vTheta = -dx * 0.0065; orbit.vPhi = -dy * 0.0065;
-        orbit.theta += orbit.vTheta; orbit.phi += orbit.vPhi;
+      // 前回の移動からの時間で割り、1/60秒あたりの回転量として慣性に使う。
+      var moveDt = clamp((e.timeStamp - lastMoveAt) / 1000, 1 / 240, 0.1);
+      lastMoveAt = e.timeStamp;
+      if (panning && pointers.size === 1) {
+        panBy(dx, dy);
+      } else if (pointers.size === 1) {
+        var turnX = -dx * 0.0065, turnY = -dy * 0.0065;
+        orbit.theta += turnX; orbit.phi += turnY;
+        orbit.vTheta = turnX / (moveDt * 60); orbit.vPhi = turnY / (moveDt * 60);
       } else if (pointers.size >= 2 && pinch) {
         var now = pinchState();
         orbit.radius *= pinch.dist / now.dist;
-        var scale = 2 * orbit.radius * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, viewH);
-        panRight.setFromMatrixColumn(camera.matrix, 0);
-        panUp.setFromMatrixColumn(camera.matrix, 1);
-        orbit.target.addScaledVector(panRight, -(now.mx - pinch.mx) * scale);
-        orbit.target.addScaledVector(panUp, (now.my - pinch.my) * scale);
+        panBy(now.mx - pinch.mx, now.my - pinch.my);
         pinch = now;
       }
     });
     function end(e) {
       if (!pointers.has(e.pointerId)) return;
       pointers.delete(e.pointerId);
-      if (pointers.size === 0) { orbit.dragging = false; document.body.classList.remove('orbiting'); }
+      if (pointers.size === 0) {
+        orbit.dragging = false;
+        panning = false;
+        document.body.classList.remove('orbiting');
+        // 指を止めてから離したときは、直前の勢いで回り続けないようにする。
+        if (e.timeStamp - lastMoveAt >= 80) orbit.vTheta = orbit.vPhi = 0;
+      }
       if (pointers.size === 1) pinch = null;
       if (pointers.size >= 2) pinch = pinchState();
       if (e.type === 'pointerup' && tap && !tap.moved && performance.now() - tap.t < 350) {
@@ -4803,6 +4955,7 @@
       var noCameraSteps = [];
       tour.steps.forEach(function (s, i) { if (!s.camera) noCameraSteps.push(i + 1); });
       if (noCameraSteps.length) warn('視点（camera）の指定がない段階があります（段階' + noCameraSteps.join('・') + '）');
+      if (fixedSimulation.slowReported) warn('計算が重いため実時間より遅く進んでいます');
       if (sfx.loopOverLimit) warn('ループ音が' + SFX_MAX_LOOPS + 'を超えています');
       if (sfx.peakRate >= 50) warn('効果音が1秒に50回以上鳴らされています（update では状態が変わったときだけ鳴らしてください）');
       var rawRadius = Number(bounds.rawRadius);
@@ -5477,6 +5630,7 @@
 
   var firstFrame = true;
   function loop() {
+    if (contextLost) return;
     requestAnimationFrame(loop);
     var raw = clock.getDelta();
     var dt = Math.min(raw, 0.05);
@@ -5602,6 +5756,10 @@
     rd.localClippingEnabled = true;
     rd.setClearColor(0x000000, 0);
     host.appendChild(rd.domElement);
+    rd.domElement.addEventListener('webglcontextlost', function (e) {
+      running = false;
+      onContextLost(e);
+    });
     land.classList.add('demo');
 
     var V = LT.Vector3, TAU = Math.PI * 2;
@@ -6349,7 +6507,7 @@ defineModel({
     { id: "suction", title: "① 吸込み：水の入口", text: "吸込みノズルから入った水は、羽根車の中心部（アイ）へまっすぐ導かれます。ここは流路の中で最も圧力が低くなる場所で、連成計は大気圧付近を示します。圧力が下がりすぎると気泡が生じる「キャビテーション」の原因になります。", camera: { position: [1.5, 0.95, 1.55], target: [0, 0, 0.1] }, focus: ["suction", "gaugeS"], section: true, duration: 12 },
     { id: "impeller", title: "② 羽根車：水に勢いを与える", text: "断面表示で羽根車の内部が見えています。回転する羽根が水を外周へ押し出し、遠心力で水の速度と圧力が高まります。羽根は回転方向と逆に反った「後ろ向き羽根」で、効率と運転の安定性に優れます。", camera: { position: [0.35, 0.25, 1.55], target: [0, 0, -0.24] }, focus: ["impeller"], section: true, speed: 0.45, duration: 13 },
     { id: "volute", title: "③ 渦巻ケーシング：速度を圧力へ", text: "羽根車を出た高速の水は外周の渦巻室へ流れ込みます。流路は出口へ向かうほど広がり、速度が落ちる分だけ圧力が上がります。粒子の色が明るいほど圧力が高いことを表しています。", camera: { position: [-0.6, 0.5, 1.7], target: [0.05, 0, -0.24] }, focus: ["casing", "cutwater"], section: true, duration: 13 },
-    { id: "discharge", title: "④ 吐出し：高圧の水を送る", text: "圧力を高めた水は吐出しノズルから配管へ送り出されます。圧力計の値は、ポンプが水に与えたエネルギーの目安です。回転数を下げると吐出し圧はおよそ回転数の2乗に比例して下がります（右の⚡で速度を変えて確かめられます）。", camera: { position: [1.9, 1.3, 1.3], target: [0.6, 0.55, -0.24] }, focus: ["discharge", "gaugeD"], section: true, duration: 13 },
+    { id: "discharge", title: "④ 吐出し：高圧の水を送る", text: "圧力を高めた水は吐出しノズルから配管へ送り出されます。圧力計の値は、ポンプが水に与えたエネルギーの目安です。回転数を下げると吐出し圧はおよそ回転数の2乗に比例して下がります。この模型では再生速度を回転数に見立てており、ツアー終了後に右の⋯から⚡を開くと確かめられます。", camera: { position: [1.9, 1.3, 1.3], target: [0.6, 0.55, -0.24] }, focus: ["discharge", "gaugeD"], section: true, duration: 13 },
     { id: "seal", title: "⑤ 軸封と軸受：回転を支え、漏れを防ぐ", text: "透視表示で内部が見えます。主軸がケーシングを貫く部分はメカニカルシールで密封され、ばねで押し付けた回転環と固定環のすき間のない摺動面が水漏れを防ぎます。後方では2組の玉軸受が主軸を支えています。", camera: { position: [1.25, 0.55, -0.4], target: [0, 0, -0.8] }, focus: ["seal", "bearings", "shaft"], xray: true, speed: 0.5, duration: 14 },
     { id: "motor", title: "⑥ 電動機と軸継手：動力の源", text: "端子箱から固定子巻線に三相交流が流れると回転磁界が生まれ、かご形回転子が引きずられるように回ります。回転はゴム入りの軸継手を通じて主軸へ伝わり、軸のわずかなずれや振動を吸収します。後端のファンは本体を冷やします。", camera: { position: [1.5, 0.8, -1.15], target: [0, 0, -1.75] }, focus: ["motor", "stator", "rotorCore", "coupling", "fan", "terminal"], xray: true, duration: 14 },
     { id: "summary", title: "まとめ：エネルギーの流れ", text: "電気エネルギー → 電動機の回転 → 羽根車が水に与える速度 → 渦巻ケーシングでの圧力、という順に変換されて水が送られます。部位をタップすると説明を表示でき、断面・透視・ラベルを切り替えて自由に観察できます。", camera: { position: [2.6, 1.4, 2.0], target: [0, 0.1, -0.75] }, focus: [], duration: 12 }
@@ -8306,10 +8464,13 @@ defineModel({
           ? M.stampedSteel
           : M.steel;
 
+        // Offset overlapping panels slightly to avoid z-fighting.
+        const layerX = (Math.floor(i / 2) % 3 - 1) * 0.01;
+
         const panel = box(
           parent,
-          0.0,
-          p[0],
+          layerX,
+          p[1],
           p[2],
           0.052,
           p[3],
@@ -9570,8 +9731,12 @@ defineModel({
     }
 
     // Pulsing signal indicators
-    D.newCount.scale.setScalar(
-      1 + 0.065 * Math.sin(time * 2.2)
+    const countPulse = 1 + 0.065 * Math.sin(time * 2.2);
+
+    D.newCount.scale.set(
+      0.22 * countPulse,
+      0.20 * countPulse,
+      0.16 * countPulse
     );
 
     D.pumpIndicator.scale.setScalar(
@@ -9725,7 +9890,7 @@ defineModel({
       id: "molten",
       title: "02 | 700度前後のアルミ溶湯",
       text: "鋳造は、アルミニウム合金を炉で溶かすところから始まります。合金の種類によりますが、溶湯はおおむね700度前後の高温です。計量した溶湯をラドルから射出スリーブへ注ぎます。オレンジ色の光は高温の金属を示しています。供給量と温度を管理し、酸化物やガスの混入を抑えることが良い鋳物を作る第一歩です。",
-      speech: "最初の工程は、アルミニウムを溶かすことです。アルミニウム合金を炉で加熱すると、おおむね七百度前後で液体になります。この熱い液体を、溶湯と呼びます。計量した溶湯を、ラドルという容器から射出スリーブへ注ぎます。オレンジ色に光っている部分が高温のアルミニウムです。温度と量を正しく管理することが、良い鋳物を作るための第一歩です。",
+      speech: "最初の工程は、アルミニウムを溶かすことです。アルミニウム合金を炉で加熱して、液体にします。この熱い液体を、溶湯と呼びます。溶湯の温度は、おおむね七百度前後が目安です。計量した溶湯を、ラドルという容器から射出スリーブへ注ぎます。オレンジ色に光っている部分が高温のアルミニウムです。温度と量を正しく管理することが、良い鋳物を作るための第一歩です。",
       camera: {
         position: [-3.85, 3.95, 3.20],
         target: [-1.43, 2.08, 0]
@@ -11815,9 +11980,11 @@ defineModel({
 
   build(ctx) {
     const T = ctx.THREE, d = ctx.data;
-    const W = d.W = 112, H = d.H = 48;
+    const W = d.W = 168, H = d.H = 72;
     const S = d.S = 2.4 / W;
-    d.cx = 28; d.cy = (H - 1) / 2;
+    // 形の寸法は横112格子を基準に決め、K倍して実際の格子に合わせる。Uは基準1格子の長さ。
+    const K = d.K = W / 112, U = S * K;
+    d.cx = 41.5; d.cy = (H - 1) / 2;
     ctx.control({ id: "shape", label: "形（1 円・2 流線形・3 板）", min: 1, max: 3, step: 1, value: 1, digits: 0 });
     ctx.control({ id: "speed", label: "流れの速さ", min: 30, max: 100, step: 10, value: 100, unit: "%", digits: 0 });
     ctx.meter({ id: "force", label: "押される力（相対値）", unit: "", digits: 0, value: 0 });
@@ -11844,13 +12011,13 @@ defineModel({
     // 計算上の障害物と同じ寸法の立体を3種類作り、選んだものだけ表示する。
     const at = [d.px(d.cx), 0, d.pz(d.cy)];
     const wing = [];
-    for (let i = 0; i <= 20; i++) { const q = i / 20; wing.push([(q * 26 - 5) * S, 13 * Math.sqrt(q) * (1 - q) * S]); }
-    for (let i = 19; i > 0; i--) { const q = i / 20; wing.push([(q * 26 - 5) * S, -13 * Math.sqrt(q) * (1 - q) * S]); }
+    for (let i = 0; i <= 20; i++) { const q = i / 20; wing.push([(q * 26 - 5) * U, 13 * Math.sqrt(q) * (1 - q) * U]); }
+    for (let i = 19; i > 0; i--) { const q = i / 20; wing.push([(q * 26 - 5) * U, -13 * Math.sqrt(q) * (1 - q) * U]); }
     const bodyGroup = ctx.group();
     d.bodies = [
-      ctx.mesh(new T.CylinderGeometry(5.3 * S, 5.3 * S, 0.2, 40), body, { parent: bodyGroup, position: [at[0], 0.1, at[2]] }),
+      ctx.mesh(new T.CylinderGeometry(5.3 * U, 5.3 * U, 0.2, 40), body, { parent: bodyGroup, position: [at[0], 0.1, at[2]] }),
       ctx.chamferExtrude(wing, 0.2, 0.01, body, { parent: bodyGroup, axis: "y", position: at }),
-      ctx.roundedBox(3 * S, 0.2, 11 * S, 0.012, body, { parent: bodyGroup, position: [at[0], 0.1, at[2]] })
+      ctx.roundedBox(3 * U, 0.2, 11 * U, 0.012, body, { parent: bodyGroup, position: [at[0], 0.1, at[2]] })
     ];
 
     // 流れに乗って動く目印。
@@ -11873,7 +12040,7 @@ defineModel({
       const f = d.fluid, shape = d.shape = ctx.input("shape", 1);
       d.speed = ctx.input("speed", 100);
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        const X = x - d.cx, Y = y - d.cy, q = (X + 5) / 26;
+        const X = (x - d.cx) / K, Y = (y - d.cy) / K, q = (X + 5) / 26;
         f.solid[y * W + x] = shape === 1 ? (X * X + Y * Y <= 27 ? 1 : 0)
           : shape === 2 ? (q >= 0 && q <= 1 && Math.abs(Y) <= 13 * Math.sqrt(q) * (1 - q) ? 1 : 0)
           : (Math.abs(X) <= 1 && Math.abs(Y) <= 5 ? 1 : 0);
@@ -11891,23 +12058,23 @@ defineModel({
         const v = Math.min(1, Math.sqrt(f.ux[i] * f.ux[i] + f.uy[i] * f.uy[i]) / u0 / 1.6);
         let curl = 0;
         if (x > 0 && x < W - 1 && y > 0 && y < H - 1)
-          curl = Math.max(-1, Math.min(1, (f.uy[i + 1] - f.uy[i - 1] - f.ux[i + W] + f.ux[i - W]) / u0 * 1.6));
+          curl = Math.max(-1, Math.min(1, (f.uy[i + 1] - f.uy[i - 1] - f.ux[i + W] + f.ux[i - W]) / u0 * 1.6 * K));
         d.pixels[j] = 10 + 40 * v + 200 * Math.max(0, curl);
         d.pixels[j + 1] = 24 + 130 * v * (1 - Math.abs(curl) * 0.7);
         d.pixels[j + 2] = 50 + 120 * v + 80 * Math.max(0, -curl);
       }
       d.tex.needsUpdate = true;
       d.dotGeo.attributes.position.needsUpdate = true;
-      ctx.setMeter("force", d.force * 1000);
-      ctx.setMeter("re", d.speed * 0.001 * 11 / 0.01);
+      ctx.setMeter("force", d.force * 1000 / K);
+      ctx.setMeter("re", d.speed * 0.001 * 11 * K / 0.015);
     };
     d.reset();
   },
 
   fixedUpdate(ctx) {
-    const d = ctx.data, f = d.fluid, steps = 4;
+    const d = ctx.data, f = d.fluid, steps = 6;
     if (d.shape !== ctx.input("shape", 1) || d.speed !== ctx.input("speed", 100)) d.reset();
-    ctx.sim.fluid2DStep(f, { speed: d.speed * 0.001, viscosity: 0.01, steps: steps });
+    ctx.sim.fluid2DStep(f, { speed: d.speed * 0.001, viscosity: 0.015, steps: steps });
     d.force += (f.forceX - d.force) * 0.02;
     for (let i = 0; i < d.N; i++) {
       const j = i * 3;
@@ -12041,7 +12208,7 @@ const RUNTIME_SPEC_TEXT = [
     '・tourの各段階にinputs:{rpm:900}のような条件を任意指定できる。その段階だけctx.inputの値が上書きされ、終了後は利用者の設定に戻る。ツアーによる変更はonInputを呼ばないので、演算時にctx.inputで読む。',
     '・fixedUpdateは停止中に実行されない。1フレームあたり最大30回。長い処理停止時には操作性を優先し、過大な追いつき計算を行わない。',
     '■ 内蔵数値演算エンジン（フェーズ6・AI自動判断対応）',
-    '・OMNIVOYAGERはThree.jsによるGPU描画を維持し、対応する数値演算には内蔵C++／WebAssemblyを自動利用する。利用者にモード選択・コンパイル・追加設定を要求しない。',
+    '・OMNIVOYAGERはThree.jsによるGPU描画を維持し、内蔵C++／WebAssembly（WASM）を使うのはheatStep、particlesStep、fluid2DStepで、ほかのctx.sim演算はJavaScriptで計算する。使い分けはランタイムが自動で行う。利用者にモード選択・コンパイル・追加設定を要求しない。',
     '・モデルコードは従来どおりJavaScriptのdefineModel形式で作成する。C++ソース、WASMバイナリ、Base64、外部コンパイラ、外部演算ライブラリをモデルコード内に書かない。',
     '・ctx.sim.pendulumStep(body, k, h) → 重力による理想単振り子の非線形運動をVelocity Verlet法で1ステップ積分する。body.thetaは鉛直下向きを0とする角度［rad］、body.omegaは角速度［rad/s］。kは重力加速度g［m/s²］を振り子長さL［m］で割った値、hは時間刻み［秒］。body.thetaとbody.omegaを直接更新し、戻り値はない。',
     '・pendulumStepは角加速度=-k×sin(theta)を用いる。小角近似を使わない。長さは正の値とし、入力値は有限値、kとhは0以上とする。時間刻みは運動周期に対して十分小さく設定する。',
@@ -12110,7 +12277,7 @@ const RUNTIME_SPEC_TEXT = [
     '・sourceは1回の呼び出しで各格子に加える温度上昇。coolingは1回あたりの放熱割合、ambientは周囲温度。安定条件を超えるrは内部で自動分割するため、モデル側で分割しない。分割が64回を超える条件はエラーになる。',
     '・鋳型と鋳物、断熱材、異なる金属の接合、発熱部品の放熱など、材料の境目や断熱が理解の鍵になる教材に使う。',
     '■ 二次元の流れ ctx.sim.createFluid2D / ctx.sim.fluid2DStep',
-    '・const fluid = ctx.sim.createFluid2D(width, height) をbuildで1回だけ呼び、ctx.dataに保持する。16×16以上、合計16384格子以下。スマホでは112×48程度を推奨する。',
+    '・const fluid = ctx.sim.createFluid2D(width, height) をbuildで1回だけ呼び、ctx.dataに保持する。16×16以上、合計16384格子以下。スマホでは112×48〜168×72を推奨する。格子を細かくするときは、障害物の寸法・viscosity・stepsも同じ倍率で増やすと、流れの様子と見た目の速さを保てる。',
     '・障害物はfluid.solid[y*width+x]=1で指定する。solidを変更したら必ずfluid.reset()を呼ぶ。流れは左(x=0)から右へ進み、上下の端は一様な流れとする。',
     '・fixedUpdateでctx.sim.fluid2DStep(fluid, { speed, viscosity, steps }) を呼ぶ。speedは0〜0.12、viscosityは0.01〜0.2、stepsは1〜12（推奨4）。いずれも格子単位。戻り値はない。',
     '・結果はfluid.ux、fluid.uy、fluid.rho（各格子の速度と密度）、fluid.forceX、fluid.forceY（障害物が受ける力の相対値）。色はDataTexture、目印の粒は速度×stepsの移動で表す。立体の障害物は計算格子と同じ寸法・位置に置く。',
@@ -12931,6 +13098,28 @@ function scheduleReadyWatchdog(token, delay = READY_WATCHDOG_MS, deferred = fals
     }, delay);
 }
 
+// 端末の都合で3D描画が失われたとき、再生画面が見えていれば1回だけ自動で読み込み直す。
+// 短時間に繰り返す場合は自動処理を止め、手動の再読み込みを案内する。
+const CONTEXT_RECOVERY_INTERVAL_MS = 60000;
+let contextLostToken = '';
+let lastContextRecoveryAt = 0;
+
+function recoverLostContext() {
+    if (!contextLostToken) return;
+    if (contextLostToken !== appState.runtimeToken) { contextLostToken = ''; return; }
+    if (document.hidden || !$('view-run').classList.contains('active')) return;
+    contextLostToken = '';
+    document.body.classList.remove('tour-playing');
+    const now = Date.now();
+    if (now - lastContextRecoveryAt < CONTEXT_RECOVERY_INTERVAL_MS) {
+        showGuide('3D表示が続けて中断されました。\n「⋯ その他 → ↻ 再読み込み」で表示し直せます', 6000);
+        return;
+    }
+    lastContextRecoveryAt = now;
+    reloadFrame();
+    showToast('3D表示が中断されたため、読み込み直しました');
+}
+
 function handleVerifyTap() {
     if ($('verify-status').dataset.state === 'diag') { openDiagnosticsModal(); return; }
     if (appState.verify.status !== 'failed') return;
@@ -13033,6 +13222,11 @@ window.addEventListener('message', event => {
             break;
         case 'thumb':
             resolveThumbCapture(data.runtimeToken, data.dataUrl);
+            break;
+        case 'context_lost':
+            clearTimeout(readyWatchdogTimer);
+            contextLostToken = data.runtimeToken;
+            recoverLostContext();
             break;
         case 'tour_ui':
             document.body.classList.toggle('tour-playing', data.active === true);
@@ -14285,8 +14479,9 @@ async function restoreDraft() {
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         if (draftTimer) saveDraft();
-    } else if (appState.awaitingReflect) {
-        showGuide('AIの回答をコピーしたら「🔁AI反映」で取り込みます', 2800);
+    } else {
+        recoverLostContext();
+        if (appState.awaitingReflect) showGuide('AIの回答をコピーしたら「🔁AI反映」で取り込みます', 2800);
     }
 });
 window.addEventListener('pagehide', () => { if (draftTimer) saveDraft(); });
@@ -15088,6 +15283,7 @@ function switchTab(tabName) {
     if (tabName === 'library') renderLibrary();
     if (tabName === 'run') {
         if (appState.frameDirty) reloadFrame();
+        recoverLostContext();
         syncNames();
     }
 }
