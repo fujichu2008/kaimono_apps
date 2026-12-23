@@ -3719,7 +3719,7 @@
     els.info.hidden = false;
     closePartsList();
     syncIsolateUi();
-    if (speech.enabled && !tour.active) speak(p.name + '。' + (p.desc || ''));
+    if (speech.enabled && !tour.active) speak(speechName(p.name) + '。' + (p.desc || ''));
     if (!tour.active) setHighlight(isolate.ids.indexOf(p.id) >= 0 ? isolate.ids : isolate.ids.concat(p.id));
   }
   function hideInfo() {
@@ -4741,21 +4741,84 @@
     enabled: false, voice: null, done: true, session: 0, timer: null
   };
   function kt(normal, kids) { return kidsMode ? kids : normal; }
+  // 読み間違えやすい専門語の読み。読み上げの直前だけ置き換え、画面の文字は変えない。
+  var SPEECH_READINGS = {
+    '溶湯': 'ようとう', '湯道': 'ゆみち', '湯口': 'ゆぐち', '鋳物': 'いもの', '鋳型': 'いがた',
+    '型締力': 'かたじめりょく', '型締め': 'かたじめ', '型開き': 'かたびらき', '離型剤': 'りけいざい',
+    '摺動面': 'しゅうどうめん', '連成計': 'れんせいけい', '舌部': 'ぜつぶ', '吐出し': 'はきだし', '吸込み': 'すいこみ',
+    '揚程': 'ようてい', '羽根車': 'はねぐるま', '内歯車': 'うちはぐるま', '歯車': 'はぐるま',
+    '軸受': 'じくうけ', '軸継手': 'じくつぎて', '軸封': 'じくふう', '渦巻': 'うずまき'
+  };
+  var SPEECH_GAP_MS = 250;
+  var readingRule = null;
+  function applyReadings(text) {
+    if (!readingRule) {
+      var map = Object.create(null), k;
+      for (k in SPEECH_READINGS) map[k] = SPEECH_READINGS[k];
+      // モデル側の readings は共通辞書より優先する。不正な値は無視する。
+      var own = MODEL && MODEL.readings;
+      if (own && typeof own === 'object' && !Array.isArray(own)) {
+        Object.keys(own).forEach(function (key) {
+          if (key && typeof own[key] === 'string' && own[key]) map[key] = own[key];
+        });
+      }
+      // 長い語を先に並べて1回で置き換える（置き換えた部分は再び置き換わらない）。
+      var words = Object.keys(map).sort(function (a, b) { return b.length - a.length; });
+      var pattern = words.map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|');
+      readingRule = { map: map, re: new RegExp(pattern, 'g') };
+    }
+    return text.replace(readingRule.re, function (word) { return readingRule.map[word]; });
+  }
+  function splitSpeech(text) {
+    return (text.match(/[^。！？!?\n]+[。！？!?]*/g) || [])
+      .map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.replace(/[。！？!?、\s]/g, ''); });
+  }
+  function voiceScore(v) {
+    var name = String(v.name || '') + ' ' + String(v.voiceURI || '');
+    if (/\b(eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i.test(name)) return 0;
+    if (/natural|neural|online|premium|enhanced|拡張|siri|google/i.test(name)) return 3;
+    return /kyoko|o-ren|otoya|nanami/i.test(name) ? 2 : 1;
+  }
   function pickVoice() {
     if (!speech.supported) return null;
     var voices = [];
     try { voices = window.speechSynthesis.getVoices() || []; } catch (e) {}
-    var ja = voices.filter(function (v) { return /^ja/i.test(v.lang || ''); });
-    var preferred = ja.filter(function (v) { return /kyoko|o-ren|otoya|nanami|google|siri/i.test(v.name || ''); });
-    return preferred[0] || ja[0] || null;
+    var best = null, bestScore = -1;
+    voices.forEach(function (v) {
+      if (!/^ja/i.test(v.lang || '')) return;
+      var score = voiceScore(v);
+      if (score > bestScore) { best = v; bestScore = score; }
+    });
+    return best;
   }
+  var SPEECH_UNITS = {
+    'm/s²': 'メートル毎秒毎秒', 'm/s': 'メートル毎秒', 'm³/h': '立方メートル毎時', 'L/s': 'リットル毎秒',
+    'kg/s': 'キログラム毎秒', 'rpm': '回転毎分', 'kW': 'キロワット', 'MPa': 'メガパスカル',
+    'N·m': 'ニュートンメートル', 'N・m': 'ニュートンメートル', '℃': '度', '%': 'パーセント', '％': 'パーセント'
+  };
+  // 数字の直後にある単位だけを対象にする。
+  var SPEECH_UNIT_RE = /([0-9０-９]) ?(m\/s²|m\/s|m³\/h|L\/s|kg\/s|rpm|kW|MPa|N[·・]m|℃|%|％)(?![A-Za-z])/g;
+  // 部位名は、かっこの外だけを読む。
+  function speechName(name) {
+    var short = String(name || '').replace(/[（(][^（）()]*[）)]/g, '').trim();
+    return short || String(name || '');
+  }
+  // 2回通しても結果が変わらないように整える。改行は文の区切りとして残す。
   function cleanSpeechText(text) {
     return String(text || '')
+      .replace(SPEECH_UNIT_RE, function (all, digit, unit) { return digit + SPEECH_UNITS[unit]; })
+      .replace(/([0-9０-９]) ?× ?(?=[0-9０-９])/g, '$1かける')
+      .replace(/[〜～](?=[0-9０-９])/g, 'から')
       .replace(/[→⇒]/g, '、')
       .replace(/[\u2190-\u21FF\u2600-\u27BF\uFE0F\u200D]|\uD83C[\uDC00-\uDFFF]|\uD83D[\uDC00-\uDFFF]|\uD83E[\uDC00-\uDFFF]/g, '')
       .replace(/[「」『』【】\[\]]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+      .replace(/[（(]([^（）()]*)[）)]/g, '、$1、')
+      .replace(/、(?=[、。！？\n])/g, '')
+      .replace(/([。！？\n])、/g, '$1')
+      .replace(/[^\S\n]+/g, ' ')
+      .replace(/ ?\n\s*/g, '\n')
+      .replace(/^[、\s]+|[、\s]+$/g, '');
   }
   function stepSpeechText(s) {
     s = s || {};
@@ -4772,54 +4835,73 @@
     speech.timer = null;
     if (speech.supported && wasSpeaking) { try { window.speechSynthesis.cancel(); } catch (e) {} }
   }
+  // 文ごとに順番に読む。取り消し（cancelSpeech）で session が変わると、残りの文は読まない。
   function speak(text) {
     cancelSpeech();
-    text = cleanSpeechText(text);
-    if (!speech.supported || !speech.enabled || !text) return;
+    if (!speech.supported || !speech.enabled) return;
+    var list = splitSpeech(applyReadings(cleanSpeechText(text)));
+    if (!list.length) return;
     var session = speech.session;
+    var index = 0;
     var finish = function () {
-      if (session !== speech.session) return;
       clearTimeout(speech.timer);
       speech.timer = null;
       speech.done = true;
       setBgmDuck(false);
     };
-    var retried = false;
-    var start = function (useVoice) {
-      var u = new window.SpeechSynthesisUtterance(text);
-      u.lang = 'ja-JP';
-      if (useVoice) {
-        if (!speech.voice) speech.voice = pickVoice();
-        if (speech.voice) u.voice = speech.voice;
-      }
-      u.rate = kidsMode ? 0.9 : 1.0;
-      u.pitch = kidsMode ? 1.15 : 1.0;
-      u.onend = finish;
-      u.onerror = function (e) {
-        var code = e && e.error ? String(e.error) : '';
-        // 選んだ声が使えない環境では、端末標準の声で1回だけ読み直す。
-        if (session === speech.session && !retried && u.voice && code !== 'interrupted' && code !== 'canceled') {
-          retried = true;
-          speech.voiceFailed = true;
-          start(false);
-          return;
-        }
-        if (code && code !== 'interrupted' && code !== 'canceled') sfxWarnOnce('読み上げに失敗しました: ' + code);
-        finish();
+    var readSentence = function () {
+      if (session !== speech.session) return;
+      var sentence = list[index];
+      var settled = false, retried = false;
+      var next = function (stuck) {
+        if (settled || session !== speech.session) return;
+        settled = true;
+        clearTimeout(speech.timer);
+        // 終了通知が来ないまま時間切れになった発話は、取り消してから次へ進む。
+        if (stuck) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+        index++;
+        if (index >= list.length) finish();
+        else speech.timer = setTimeout(readSentence, SPEECH_GAP_MS);
       };
-      // 読み上げ中の発話が途中で破棄されないよう、参照を保持しておく。
-      speech.current = u;
-      try {
-        var ss = window.speechSynthesis;
-        if (ss.paused) ss.resume();
-        ss.speak(u);
-      } catch (err) { finish(); }
+      var start = function (useVoice) {
+        var u = new window.SpeechSynthesisUtterance(sentence);
+        u.lang = 'ja-JP';
+        if (useVoice) {
+          if (!speech.voice) speech.voice = pickVoice();
+          if (speech.voice) u.voice = speech.voice;
+        }
+        u.rate = kidsMode ? 0.9 : 1.0;
+        u.pitch = kidsMode ? 1.05 : 1.0;
+        u.onend = function () { if (speech.current === u) next(false); };
+        u.onerror = function (e) {
+          if (speech.current !== u || settled || session !== speech.session) return;
+          var code = e && e.error ? String(e.error) : '';
+          // 選んだ声が使えない環境では、端末標準の声で1回だけ読み直す。
+          if (!retried && u.voice && code !== 'interrupted' && code !== 'canceled') {
+            retried = true;
+            speech.voiceFailed = true;
+            start(false);
+            return;
+          }
+          if (code && code !== 'interrupted' && code !== 'canceled') sfxWarnOnce('読み上げに失敗しました: ' + code);
+          next(false);
+        };
+        // 読み上げ中の発話が途中で破棄されないよう、参照を保持しておく。
+        speech.current = u;
+        // 終了通知が来ない環境でもツアーが止まらないよう、文ごとに上限時間を決めておく。
+        clearTimeout(speech.timer);
+        speech.timer = setTimeout(function () { next(true); }, sentence.length * 280 + 4000);
+        try {
+          var ss = window.speechSynthesis;
+          if (ss.paused) ss.resume();
+          ss.speak(u);
+        } catch (err) { next(false); }
+      };
+      start(!speech.voiceFailed);
     };
     speech.done = false;
     setBgmDuck(true);
-    // 終了通知が来ない環境でもツアーが止まらないよう、文字数から上限時間を決めておく。
-    speech.timer = setTimeout(finish, text.length * 280 + 4000);
-    start(!speech.voiceFailed);
+    readSentence();
   }
   function toggleSpeech() {
     if (!speech.supported) return;
@@ -4827,7 +4909,7 @@
     if (!speech.enabled) { cancelSpeech(); return; }
     // ボタンのタップ内で最初の読み上げを始め、iPhoneの音声制限を解除する。
     if (tour.active && !tour.done) speak(stepSpeechText(tour.steps[tour.index]));
-    else if (infoPart) speak(infoPart.name + '。' + (infoPart.desc || ''));
+    else if (infoPart) speak(speechName(infoPart.name) + '。' + (infoPart.desc || ''));
     else speak(kt('音読をオンにしました。', 'よみあげを はじめるよ。'));
   }
   function initKidsAndSpeech() {
@@ -12464,6 +12546,7 @@ const RUNTIME_SPEC_TEXT = [
     '・外観、材質、カメラ、解説ツアー、音声、通常の機械アニメーションには従来のThree.jsとctx APIを使用する。既存モデルの修正では数値演算の導入が必要な場合だけ対象箇所を変更する。',
     '・粒子は既定で断面処理の対象外（内部の流れが断面表示で見える）。断面で消したくない部品は noSection: true',
     '・音読がONのとき、ランタイムはツアー各段階の speech（なければ title と text）をブラウザの音声で読み上げ、読み終わるまで次の段階へ進まない。部位をタップしたときは name と desc を読み上げる',
+    '・音読がONのときの読み方は、defineModelのreadings: { "語": "よみ" }（任意）で指定できる。画面の文字は変わらず、共通の読み辞書より優先される',
     '■ 効果音 ctx.sound（任意。外部の音声ファイル・URL・Base64音声は使わず、Web Audio の合成で鳴らす）',
     '・ctx.sound.play(name, { volume: 0〜1, pitch: 倍率, at: Object3D または [x,y,z] }) → 単発の音。at を渡すと画面上の左右位置に合わせて左右に振る',
     '・ctx.sound.loop(name, { volume, pitch }) → ループ音。戻り値 handle は setVolume(v) / setPitch(p) / stop()。build や onStep で開始してよい',
@@ -12616,7 +12699,8 @@ const CREATE_OUTPUT_TEXT = [
 
 const KIDS_TEXT = [
     '[こどもモード（小学校低学年向け）の要件（最優先。上の品質要件と食い違う点はこちらを優先）]',
-    '・対象は小学校1〜3年生。title・summary・部位の name と desc・ツアーの title と text と speech は、ひらがなとカタカナだけで書き、漢字を使わない。数字は算用数字でよい。',
+    '・対象は小学校1〜3年生。title・summary・部位の name と desc・ツアーの title と text は、ひらがなとカタカナだけで書き、漢字を使わない。数字は算用数字でよい。',
+    '・読み上げ専用の speech だけは、内容と言い回しをやさしく保ったまま、普通の漢字かな交じり文で書く（音声の区切りと抑揚を自然にするため）。',
     '・文節の間に半角スペースを入れる分かち書きにする（例: 「みずを ぐるぐる まわして おしだすよ」）。',
     '・1文は20〜30字ほどに短くする。ツアー1段階の text は2〜3文・60〜100字、部位の desc は1〜2文・20〜50字。',
     '・やさしい言葉で語りかける（「みてみよう」「〜だよ」「すごいね」）。むずかしい言葉は使わず、どうしても使うときは すぐに説明する。',
@@ -12633,6 +12717,8 @@ const NARRATION_TEXT = [
     '[音読モードの要件]',
     '・defineModel に narration: true を入れる（ツアーの説明がブラウザの音声で読み上げられる）。',
     '・ツアーの各段階に speech を付ける。speech は text と同じ内容を、耳で聞いて分かる自然な言い回しにした文にする。記号・絵文字・かっこ書き・矢印は入れない。',
+    '・speech は1文を短くし、話し言葉で書く。',
+    '・読み間違えやすい専門語は、defineModel の readings に { "語": "よみ" } の形で登録する。',
     '・読み上げが終わるまで次の段階へ進まないので、duration は目安でよい（1文字あたり0.25秒＋2秒ほど）。'
 ].join('\n');
 
