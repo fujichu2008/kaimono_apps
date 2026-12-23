@@ -7692,6 +7692,11 @@ defineModel({
     }
 
     function createCasting(parent, material, pos, withRunner) {
+      // A single material, or one material per thickness zone.
+      const mats = material.isMaterial
+        ? { wall: material, rib: material, boss: material, runner: material }
+        : material;
+
       const casting = ctx.group({
         parent: parent,
         position: pos
@@ -7700,7 +7705,7 @@ defineModel({
       // Extruded XY profile rotated into YZ plane
       const shell = ctx.mesh(
         castingGeometry,
-        material,
+        mats.wall,
         {
           parent: casting,
           rotation: [0, Math.PI / 2, 0]
@@ -7719,7 +7724,7 @@ defineModel({
           0.10,
           1.18,
           0.09,
-          material
+          mats.rib
         );
       }
 
@@ -7732,7 +7737,7 @@ defineModel({
           0.10,
           0.085,
           1.28,
-          material
+          mats.rib
         );
       }
 
@@ -7744,7 +7749,7 @@ defineModel({
           [0.075, 0.55, -0.43]
         ],
         0.045,
-        material,
+        mats.rib,
         casting
       );
 
@@ -7756,7 +7761,7 @@ defineModel({
           [0.075, 0.55, 0.43]
         ],
         0.045,
-        material,
+        mats.rib,
         casting
       );
 
@@ -7770,7 +7775,7 @@ defineModel({
             z,
             0.105,
             0.075,
-            material,
+            mats.boss,
             "x"
           );
 
@@ -7797,7 +7802,7 @@ defineModel({
           runner,
           -0.045, BISCUIT_Y, 0,
           0.11, 0.15,
-          material,
+          mats.runner,
           "x"
         );
 
@@ -7809,7 +7814,7 @@ defineModel({
             0.014,
             0.072,
             0.06,
-            material
+            mats.runner
           );
         }
       }
@@ -7841,10 +7846,146 @@ defineModel({
 
     D.castHot = castHot;
 
-    // Cooled version occupies same position
+    // Cooling calculation (run once at build time).
+    // A 2D slice through die / casting / die, 2.5 mm per cell.
+    // The slice holds a thin wall, a rib, a boss and the biscuit,
+    // so the order of solidification follows from thickness.
+    // Representative values for an Al-Si die casting alloy.
+    // Uniform heat capacity and perfect die contact are assumed.
+    function computeCooling() {
+      const W = 42;
+      const H = 30;
+      const N = W * H;
+      const DIE = 200;
+      const POUR = 650;
+      const SOLIDUS = 555;
+      const LIQUIDUS = 610;
+      const LATENT = 390; // latent heat / specific heat [deg C]
+      const RANGE = LIQUIDUS + LATENT - SOLIDUS;
+
+      // [name, first column, last column, thickness in cells]
+      const zones = [
+        ["wall", 0, 7, 2],
+        ["rib", 8, 12, 4],
+        ["link", 13, 16, 2],
+        ["boss", 17, 23, 6],
+        ["link", 24, 27, 2],
+        ["runner", 28, 41, 10]
+      ];
+
+      const temp = new Float64Array(N).fill(DIE);
+      const before = new Float64Array(N);
+      const heat = new Float64Array(N);
+      const conductivity = new Float64Array(N).fill(0.13);
+      const fixed = new Uint8Array(N);
+      const cells = { wall: [], rib: [], boss: [], runner: [] };
+      const metal = [];
+
+      for (let x = 0; x < W; x++) {
+        // Cooling water lines hold both outer rows at die temperature.
+        fixed[x] = 1;
+        fixed[N - W + x] = 1;
+      }
+
+      for (const zone of zones) {
+        for (let x = zone[1]; x <= zone[2]; x++) {
+          for (let k = 0; k < zone[3]; k++) {
+            const i = (H / 2 - zone[3] / 2 + k) * W + x;
+            temp[i] = POUR;
+            heat[i] = POUR + LATENT;
+            conductivity[i] = 1;
+            metal.push(i);
+            if (cells[zone[0]]) cells[zone[0]].push(i);
+          }
+        }
+      }
+
+      const frames = [];
+      const liquidOf = function(i) {
+        return Math.max(0, Math.min(1, (heat[i] - SOLIDUS) / RANGE));
+      };
+
+      const record = function() {
+        const frame = { solid: 0 };
+
+        for (const name of Object.keys(cells)) {
+          let liquid = 0;
+          let sum = 0;
+
+          for (const i of cells[name]) {
+            liquid += liquidOf(i);
+            sum += temp[i];
+          }
+
+          const count = cells[name].length;
+          frame[name] = { liquid: liquid / count, temp: sum / count };
+        }
+
+        let all = 0;
+        for (const i of metal) all += liquidOf(i);
+        frame.solid = 1 - all / metal.length;
+        frames.push(frame);
+        return all;
+      };
+
+      // Diffusivity 5.5e-5 m2/s, time step 0.02 s.
+      const dt = 0.02;
+      const r = 5.5e-5 * dt / (0.0025 * 0.0025);
+
+      record();
+
+      for (let step = 1; step <= 2000; step++) {
+        before.set(temp);
+        ctx.sim.heatField(temp, W, H, {
+          r: r,
+          conductivity: conductivity,
+          fixed: fixed
+        });
+
+        // Enthalpy method: latent heat holds back the temperature drop.
+        for (const i of metal) {
+          heat[i] += temp[i] - before[i];
+          const q = heat[i];
+
+          if (q >= LIQUIDUS + LATENT) {
+            temp[i] = q - LATENT;
+          } else if (q > SOLIDUS) {
+            temp[i] =
+              SOLIDUS +
+              (LIQUIDUS - SOLIDUS) * (q - SOLIDUS) / RANGE;
+          } else {
+            temp[i] = q;
+          }
+        }
+
+        if (step % 5 === 0 && record() <= 0) break;
+      }
+
+      return frames;
+    }
+
+    D.cooling = computeCooling();
+    D.coolZones = ["wall", "rib", "boss", "runner"];
+    D.castMats = {};
+
+    for (const name of D.coolZones) {
+      D.castMats[name] = ctx.mat("aluminum", {
+        color: "#b9d6e3",
+        emissive: "#ff4c00",
+        emissiveIntensity: 0,
+        metalness: 0.83,
+        roughness: 0.25,
+        side: T.DoubleSide
+      });
+    }
+
+    D.coldColor = new T.Color("#b9d6e3");
+    D.hotColor = new T.Color("#ff8b19");
+
+    // Cooling version occupies same position
     const castCold = createCasting(
       productCarrier,
-      M.aluminum,
+      D.castMats,
       [0, 0, 0],
       true
     );
@@ -7853,9 +7994,8 @@ defineModel({
 
     castCold.group.visible = false;
 
-    // Solidification color interpolation is represented by
-    // switching from hot to finished material.
-    // The actual alloy phase transformation is not simulated.
+    // During solidification the zone materials follow the
+    // calculated cooling history (see computeCooling).
 </script>
 
 <!-- SAMPLE: ギガキャスト（第2分割 / 全3分割） -->
@@ -9375,11 +9515,35 @@ defineModel({
 
     let solidification = 0;
 
-    if (phase === 3) {
-      solidification =
-        smooth01((phaseTime - 9.2) / 4.0);
-    } else if (phase > 3) {
-      solidification = 1;
+    if (phase >= 3) {
+      // Look up the calculated cooling history. The early part
+      // is stretched so that the thin walls can be observed.
+      const progress = clamp01((phaseTime - 9.2) / 4.0);
+      const last = D.cooling.length - 1;
+      const at = progress * progress * last;
+      const index = Math.min(last - 1, Math.floor(at));
+      const mix = at - index;
+      const from = D.cooling[index];
+      const to = D.cooling[index + 1];
+      const fade = 1 - smooth01((phaseTime - 13.2) / 2.0);
+
+      solidification = from.solid + (to.solid - from.solid) * mix;
+
+      for (const name of D.coolZones) {
+        const a = from[name];
+        const b = to[name];
+        const liquid = a.liquid + (b.liquid - a.liquid) * mix;
+        const degrees = a.temp + (b.temp - a.temp) * mix;
+
+        // The glow shows remaining liquid first, then temperature.
+        const glow =
+          (0.75 * liquid + 0.25 * clamp01((degrees - 250) / 400)) * fade;
+
+        const material = D.castMats[name];
+        material.color.copy(D.coldColor).lerp(D.hotColor, glow);
+        material.emissiveIntensity = 1.9 * glow;
+        material.metalness = 0.83 - 0.58 * glow;
+      }
     }
 
     // Product exists from the end of filling until it
@@ -9390,11 +9554,11 @@ defineModel({
     D.castHot.group.visible =
       productExists &&
       cavityFilled &&
-      solidification < 0.58;
+      phase === 2;
 
     D.castCold.group.visible =
       productExists &&
-      solidification >= 0.58;
+      phase >= 3;
 
     // Die face temperature glow
     let dieHeat = 0;
@@ -9967,8 +10131,8 @@ defineModel({
     {
       id: "cooling",
       title: "06 | 急速冷却と凝固",
-      text: "金型に充填されたアルミニウムは、金型へ熱を奪われて凝固します。青く光る経路は金型の冷却水路です。冷却は速ければよいわけではなく、温度むらを減らして、ひずみや割れ、内部欠陥を防ぐことが重要です。金型温度と凝固を適切に制御することで、薄く複雑な大型鋳造品の寸法精度と品質を確保します。",
-      speech: "アルミニウムが金型に行き渡ると、次は冷却です。液体だったアルミニウムが熱を失い、固体へ変わります。青く光る線は、金型の中を流れる冷却水を表しています。ただし、単純に速く冷やせばよいわけではありません。冷え方にむらがあると、製品が変形したり、内部に欠陥が発生したりします。金型の温度を適切に管理することが、製品の品質を左右します。",
+      text: "金型に充填されたアルミニウムは、金型へ熱を奪われて凝固します。橙色が消えた所から固まり、薄い壁が先、厚いビスケットが最後です（代表値の熱計算を短い時間に縮めて表示）。青く光る経路は金型の冷却水路です。冷却は速ければよいわけではなく、温度むらを減らして、ひずみや割れ、内部欠陥を防ぐことが重要です。金型温度と凝固を適切に制御することで、薄く複雑な大型鋳造品の寸法精度と品質を確保します。",
+      speech: "アルミニウムが金型に行き渡ると、次は冷却です。液体だったアルミニウムが熱を失い、固体へ変わります。橙色が消えていく順番に注目してください。薄い壁が先に固まり、厚いビスケットが最後に固まります。青く光る線は、金型の中を流れる冷却水を表しています。ただし、単純に速く冷やせばよいわけではありません。冷え方にむらがあると、製品が変形したり、内部に欠陥が発生したりします。金型の温度を適切に管理することが、製品の品質を左右します。",
       camera: {
         position: [-0.65, 2.40, 1.72],
         target: [0.03, 1.42, -0.12]
