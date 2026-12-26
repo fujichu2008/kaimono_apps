@@ -1,4 +1,4 @@
-const CACHE_NAME = "appstudio-pwa-ひょうしきタウン-48fa14d1f945dc886563";
+const CACHE_NAME = "appstudio-pwa-ひょうしきタウン-cf21b1869a23b813baf2";
 const CACHE_PREFIX = "appstudio-pwa-ひょうしきタウン-";
 const PRECACHE_URLS = [
     "./",
