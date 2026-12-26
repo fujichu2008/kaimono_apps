@@ -1,4 +1,4 @@
-const CACHE_NAME = "appstudio-pwa-ハムスケ大冒険-11230f9cc8e691fa2aac";
+const CACHE_NAME = "appstudio-pwa-ハムスケ大冒険-7ac1e30c0f654d15ce8b";
 const CACHE_PREFIX = "appstudio-pwa-ハムスケ大冒険-";
 const PRECACHE_URLS = [
     "./",
