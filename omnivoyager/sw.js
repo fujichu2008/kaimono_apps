@@ -1,4 +1,4 @@
-const CACHE_NAME = "appstudio-pwa-omnivoyager-317a123a224ffe4c70f9";
+const CACHE_NAME = "appstudio-pwa-omnivoyager-7fb7e73616392bb32af5";
 const CACHE_PREFIX = "appstudio-pwa-omnivoyager-";
 const PRECACHE_URLS = [
     "./",

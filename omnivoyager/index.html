@@ -2645,7 +2645,21 @@
     });
     if (p.side == null) p.side = T.DoubleSide;
     var physical = p.clearcoat != null || p.transmission != null;
-    return physical ? new T.MeshPhysicalMaterial(p) : new T.MeshStandardMaterial(p);
+    var result = physical ? new T.MeshPhysicalMaterial(p) : new T.MeshStandardMaterial(p);
+    if (result.onBeforeCompile === T.Material.prototype.onBeforeCompile) {
+      result.onBeforeCompile = softenEmission;
+    }
+    return result;
+  }
+  // r128: 発光マップ適用後、照明との合成・ACES変換前に発光だけを圧縮。
+  function softenEmission(shader) {
+    var tag = '#include <emissivemap_fragment>';
+    shader.fragmentShader = shader.fragmentShader.replace(tag, tag + [
+      '',
+      'float ovPeak = max(totalEmissiveRadiance.r, max(totalEmissiveRadiance.g, totalEmissiveRadiance.b));',
+      'float ovExcess = max(ovPeak - 1.2, 0.0);',
+      'totalEmissiveRadiance *= (1.2 + ovExcess / (1.0 + ovExcess * 0.65)) / max(ovPeak, 1.2);'
+    ].join('\n'));
   }
   function mesh(geo, material, o) {
     o = o || {};
@@ -3132,12 +3146,66 @@
     m.userData.__ov = ov;
     return ov;
   }
+  var focusList = [], focusPool = [];
+  var focusStyle = { peak: 0.24, knee: 0.36, frequency: 4.2, rise: 0.18 };
+  function focusWeight(m) {
+    if (!m || m.visible === false || m.colorWrite === false) return 0;
+    var c = m.color, e = m.emissive;
+    var k = e && Number.isFinite(m.emissiveIntensity) ? Math.max(0, m.emissiveIntensity) : 0;
+    var light = c ? c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 : 0.8;
+    var glow = k ? k * (0.5 * Math.max(e.r, e.g, e.b) + 0.1063 * e.r + 0.3576 * e.g + 0.0361 * e.b) : 0;
+    var a = m.transparent ? clamp(m.opacity, 0, 1) : 1;
+    if (m.map || m.emissiveMap || m.vertexColors || m.isShaderMaterial) a *= 0.25;
+    if (c) a /= 1 + 2 * (Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b));
+    return a / ((1 + 4 * light * light) * (1 + 12 * glow * glow));
+  }
+  function updateFocusLight(dt) {
+    var s = focusStyle, pulse = 0.78 + 0.22 * Math.sin(performance.now() * 0.001 * s.frequency);
+    for (var i = 0; i < focusList.length; i++) {
+      var ov = focusList[i], src = ov.parent;
+      if (!src || src.userData.__isoGhost) { ov.visible = false; continue; }
+      var m = src.material, w = 1;
+      if (Array.isArray(m)) {
+        // 既存の単一オーバーレイを保ち、最も光に敏感な面に合わせる。
+        if (!m.length) w = 0;
+        for (var j = 0; j < m.length; j++) w = Math.min(w, focusWeight(m[j]));
+      } else w = focusWeight(m);
+      if (src.isInstancedMesh) {
+        ov.count = src.count;
+        ov.instanceMatrix = src.instanceMatrix;
+        if (src.instanceColor) w *= 0.25;
+      }
+      ov.geometry = src.geometry;
+      ov.userData.fade = Math.min(1, ov.userData.fade + dt / s.rise);
+      var x = s.peak * pulse * w * smooth(ov.userData.fade);
+      ov.material.opacity = x / (1 + x / s.knee);
+      ov.visible = ov.material.opacity > 0.001;
+    }
+  }
   function setHighlight(ids) {
-    root.traverse(function (o) { if (o.userData.__isOverlay) o.visible = false; });
     highlightIds = (Array.isArray(ids) ? ids : []).filter(function (id) { return !!parts[id]; });
-    var meshes = focusMeshes();
-    meshes.forEach(function (m) { var ov = ensureOverlay(m); if (ov) ov.visible = true; });
-    overlayActive = meshes.length > 0;
+    var next = new Set(focusMeshes());
+    for (var i = 0; i < focusList.length; i++) {
+      var old = focusList[i];
+      if (!next.has(old.parent)) {
+        old.visible = false;
+        focusPool.push(old.material);
+        old.material = overlayMat;
+      }
+    }
+    focusList.length = 0;
+    next.forEach(function (m) {
+      var ov = ensureOverlay(m);
+      if (!ov) return;
+      if (ov.material === overlayMat) {
+        ov.material = focusPool.pop() || overlayMat.clone();
+        ov.material.clippingPlanes = hasNoSection(m) ? null : overlayMat.clippingPlanes;
+        ov.userData.fade = 0;
+      }
+      focusList.push(ov);
+    });
+    while (focusPool.length) focusPool.pop().dispose();
+    overlayActive = focusList.length > 0;
     if (view.xray) setXray(true);
   }
   // ----- 断面の切り口の塗りつぶし（擬似キャップ）と、切る設定の付け直し -----
@@ -3161,15 +3229,21 @@
       .replace('#include <dithering_fragment>', '#include <dithering_fragment>\n' + CAP_FRAG);
   }
   function capCacheKey() { return 'omnivoyager-cap-v1'; }
+  function litCapCompile(shader) {
+    softenEmission(shader);
+    capOnBeforeCompile(shader);
+  }
+  function litCapKey() { return 'omnivoyager-cap-lit-v2'; }
   // 対象: 断面処理を付ける不透明な MeshStandard / MeshPhysical 材質だけ。設定できたら true を返す。
   function installCap(m) {
     if (!capU || !m || !m.isMeshStandardMaterial || m.wireframe) return false;
     if (!m.userData || m.userData.__capInstalled || m.userData.__overlay) return false;
-    if (m.onBeforeCompile !== T.Material.prototype.onBeforeCompile) return false;
+    var lit = m.onBeforeCompile === softenEmission;
+    if (!lit && m.onBeforeCompile !== T.Material.prototype.onBeforeCompile) return false;
     var origTransparent = m.userData.__orig ? m.userData.__orig.transparent : m.transparent;
     if (origTransparent) return false;
-    m.onBeforeCompile = capOnBeforeCompile;
-    m.customProgramCacheKey = capCacheKey;
+    m.onBeforeCompile = lit ? litCapCompile : capOnBeforeCompile;
+    m.customProgramCacheKey = lit ? litCapKey : capCacheKey;
     m.userData.__capInstalled = true;
     return true;
   }
@@ -3333,7 +3407,7 @@
     grid.material.transparent = true; grid.material.opacity = 0.32; grid.material.depthWrite = false;
     scene.add(grid);
     overlayMat = new T.MeshBasicMaterial({
-      color: 0x2fa8ff, transparent: true, opacity: 0.3, blending: T.AdditiveBlending, depthWrite: false,
+      color: 0x079dea, transparent: true, opacity: 0, blending: T.NormalBlending, depthWrite: false, toneMapped: false,
       polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
     });
     overlayMat.userData.__overlay = true;
@@ -5519,7 +5593,7 @@
     'vec3 pick(vec2 uv) {',
     '  vec3 c = texture2D(tMap, uv).rgb;',
     '  float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));',
-    '  return c * smoothstep(0.82, 1.0, hi) * mix(0.12, 1.0, (hi - lo) / max(hi, 0.001));',
+    '  return c * smoothstep(0.85, 1.0, hi) * mix(0.045, 1.0, (hi - lo) / max(hi, 0.001));',
     '}',
     'void main() {',
     '  gl_FragColor = vec4((pick(vUv + uTexel) + pick(vUv - uTexel) + pick(vUv + vec2(uTexel.x, -uTexel.y)) + pick(vUv + vec2(-uTexel.x, uTexel.y))) * 0.25, 1.0);',
@@ -5539,7 +5613,15 @@
   var STUDIO_GLOW_OUT = [
     'varying vec2 vUv;',
     'uniform sampler2D tMap; uniform float uAmount;',
-    'void main() { vec3 c = texture2D(tMap, vUv).rgb * uAmount; gl_FragColor = vec4(c, max(c.r, max(c.g, c.b))); }'
+    'uniform sampler2D tBase;',
+    'void main() {',
+    '  vec3 base = texture2D(tBase, vUv).rgb;',
+    '  vec3 c = texture2D(tMap, vUv).rgb * uAmount;',
+    '  float peak = max(c.r, max(c.g, c.b));',
+    '  float room = max(0.0, 1.0 - max(base.r, max(base.g, base.b)));',
+    '  float gain = room / max(0.001, room + peak);',
+    '  gl_FragColor = vec4(c * gain, peak * gain);',
+    '}'
   ].join('\n');
 
   function studioMaterial(fragment, uniforms, output) {
@@ -5572,7 +5654,7 @@
         aoOut: studioMaterial(STUDIO_AO_OUT, { tMap: { value: null }, uAmount: { value: 0.8 } }, 'shade'),
         bright: studioMaterial(STUDIO_BRIGHT, { tMap: { value: null }, uTexel: texel() }),
         glowBlur: studioMaterial(STUDIO_GLOW_BLUR, { tMap: { value: null }, uTexel: texel() }),
-        glowOut: studioMaterial(STUDIO_GLOW_OUT, { tMap: { value: null }, uAmount: { value: 0.8 } }, 'glow')
+        glowOut: studioMaterial(STUDIO_GLOW_OUT, { tMap: { value: null }, tBase: { value: null }, uAmount: { value: 0.65 } }, 'glow')
       };
       studio.scene = new T.Scene();
       studio.cam = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -5700,6 +5782,7 @@
         studioPass(m.glowBlur, studio.glowA);
       });
       m.glowOut.uniforms.tMap.value = studio.glowA.texture;
+      m.glowOut.uniforms.tBase.value = studio.copy;
       studioPass(m.glowOut, null);
     } catch (e) {
       stopStudio(e);
@@ -5747,7 +5830,7 @@
       var secNow = performance.now();
       if (secNow - secSyncAt > 1000) { secSyncAt = secNow; syncSectionMaterials(); }
     }
-    if (overlayActive) overlayMat.opacity = 0.14 + 0.16 * (0.5 + 0.5 * Math.sin(performance.now() * 0.006));
+    if (overlayActive) updateFocusLight(dt);
     renderer.render(scene, camera);
     renderStudio();
     if (thumbPending) captureThumb();
@@ -12423,6 +12506,7 @@ const RUNTIME_SPEC_TEXT = [
     '・ctx.THREE / ctx.scene / ctx.camera / ctx.root（モデルの親Group）/ ctx.data（自由に使える共有オブジェクト）/ ctx.TAU',
     '・ctx.state: { time, dt, speed, playing, step, stepId, tourActive }（読み取り専用として扱う）',
     '・ctx.mat(kind, overrides) → 材質。kind: steel, polished, castIron, aluminum, copper, brass, gold, paint, plastic, rubber, ceramic, glass, water, tissue, emissive, wire。overrides: color, metalness, roughness, opacity, transparent, emissive, emissiveIntensity, clearcoat, map など',
+    '・emissive プリセットの既定強度は2。広い面を避け、弱い表示灯は emissiveIntensity 0.15〜0.5 を目安に明示する。高温部などは色と階調が残る範囲で強めてよい。',
     '・ctx.mesh(geometry, material, { position, rotation:[x,y,z], scale, parent, shadow, noSection }) → Mesh',
     '・ctx.group({ position, rotation, scale, parent, noSection }) → Group',
     '・ctx.lathe([[r,y],...], material, { axis:"y"|"x"|"z", segments, phiLength, position, rotation, parent }) → 回転体（筒・円盤・フランジ・ノズル・軸受）',
@@ -12664,7 +12748,7 @@ const QUALITY_TEXT = [
     '・内部構造: 外観だけでなく内部の主要部品を省略せずに作る。断面（section）と透視（xray）で内部が理解できる配置にし、section の切断面を適切に設定する。',
     '・材質: 金属・鋳物・塗装・ゴム・樹脂・ガラス・流体・生体組織などを ctx.mat で描き分け、色と roughness で質感差を出す。',
     '・陰影と光: 新規作成と作り直しでは defineModel に look: "studio" を必ず入れる。既存モデルの修正では、光・影・質感・立体感の向上を頼まれた場合だけ追加し、それ以外の修正では付け外ししない。温度・流速などを色で読み取る面が主役の教材では、色が変わって見えるため入れない。',
-    '・look: "studio" では、部品のすき間、段差、ボルトの根元、床との接地部に自動で陰が付く。部品を浮かせたりめり込ませたりせず、合わせ目や段差を形状で作る。発光は火花・溶湯・ランプなど本当に光る部分だけに彩度のある色で使い、白い広い面を emissive にしない。陰やにじみを独自のシェーダーや半透明の板で重ねて作らない。',
+    '・注目部位は focus で示し、強い白色発光や点滅を重ねない。発光は光源や熱・電流などの説明に絞り、白い面や金属面の凹凸、色分布、テクスチャを保つ。look: "studio" では接触部の陰と光のにじみが自動で付く。合わせ目や段差は形状で作り、浮きやめり込みを避け、陰やにじみを独自に重ねない。',
     '・動作: 実際の動作原理に沿った連動（回転比、位相、往復運動、開閉タイミング、拍動など）を update で再現する。',
     '・エフェクト: 流体・気体・熱・火花・電流・力の伝わり方などを ctx.flow / ctx.particles と発光材質で表現し、働きが一目で分かるようにする。圧力・温度・速度の変化は色の変化でも示す。',
     '・部位: 学習に重要な部位を8〜25個 ctx.part で登録する。name は短い正式名称、desc は役割を40〜120字で説明する。',
@@ -12707,7 +12791,7 @@ const KIDS_TEXT = [
     '・身近なものにたとえる（例: 羽根車 → ぐるぐる まわる かざぐるま、心臓 → からだの ポンプ）。',
     '・部位は大事なものを6〜12個にしぼり、やさしい呼び名にする。本当の名前を教えたいときは「かっこ」でカタカナを添える。',
     '・ツアーは5〜8段階。「これは なにかな？」→「なかを のぞいてみよう」→「どうやって うごくの？」→「どんな やくめ？」→「まとめ」のように、問いかけと発見の流れにする。終わりの近くに、こたえを次の段階で言う「クイズ」の段階を1つ入れる。',
-    '・演出: 明るく はっきりした色で、動きは少しゆっくり（speed 0.5〜0.8）。大事なところは focus と発光で目立たせ、流れや動きのエフェクトで「見て分かる」ようにする。こわい・きけんな表現はしない。',
+    '・演出: 明るく はっきりした色で、動きは少しゆっくり（speed 0.5〜0.8）。大事なところは 色・動き・視点と focus で示し、発光を重ねず、流れや動きのエフェクトで「見て分かる」ようにする。こわい・きけんな表現はしない。',
     '・やさしくしても、まちがった説明にはしない。仕組みの本当の順番と働きは正しく伝える。',
     '・じっけん機能を使う場合は、つまみを1〜2個にしぼり、操作名・計測名・experimentNoteもひらがなとカタカナを中心にする。変化を数字だけでなく、見た目の変化でも分かるようにする。',
     '・defineModel に kids: true を必ず入れる。'
