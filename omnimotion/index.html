@@ -670,7 +670,7 @@
             <li><b>全編C++作品の修正</b>も通常の動画と同じ手順です。直したい内容を書くだけで、AIがコードを調べて修正方法と対象範囲を判断します。</li>
             <li><b>AIからの回答ファイル</b>は、<b>🔁 AI反映</b>を長押しして「📂 AIのテキストファイルから反映」で取り込めます。コードやパッチをコピーして反映する方法も引き続き使用できます。</li>
             <li><b>⋯ その他 → 🌐 GitHubに公開</b>で、動画を再生専用のHTMLにしてGitHubへアップロードできます。リポジトリの GitHub Pages を有効にすると、表示されたURLで誰でも再生できます（トークンは Contents の書き込み権限が必要）。</li>
-            <li><b>描画方式</b>は、新規作成で選べます。「🎥 GPU描画＋C++演出」（標準）は高画質で、用意された人物モデル（portraitV3）を使えます。「🧮 全編C++」は上級者向けで、立体・人物をすべて作品固有のC++でCPU描画します。端末によっては解像度が下がります。</li>
+            <li><b>描画方式</b>は、新規作成で選べます。「🎥 3D（GPU描画＋C++演出）」（標準）は高画質で、用意された人物モデルを使えます。「🎨 2Dアニメ」は、背景も人物もイラスト調の2Dで描きます。「🧮 全編C++」は上級者向けで、立体・人物をすべて作品固有のC++でCPU描画します。端末によっては解像度が下がります。</li>
             <li><b>BGM</b>は、新規作成で「🎼 場面ごとのBGMつき」を選ぶと、AIが場面に合わせて独奏〜8重奏の曲を作ります。今の動画に付けたいときは<b>🤖 指示</b>の「🎼 BGMを追加」を使います。BGMは画面に触れてから鳴り、音色の読み込みに通信が必要です（読み込めないときはBGMなしで再生）。</li>
             <li><b>🎻 楽器・編成の指定</b>はAI指示欄に「冒頭はピアノ独奏、中盤は弦楽四重奏、最後は壮大な八重奏」「全編をピアノとチェロの二重奏で」などと書いてください。指定がなければAIが選びます。多くの楽器を使用する場合は、最初の音色の読み込みに時間がかかることがあります。</li>
         </ol>
@@ -1499,6 +1499,7 @@ body.ctrl-hidden{cursor:none}
   // 深度テクスチャを使用する任意の被写界深度。
   // 3Dだけに適用し、字幕・タイトル・図解には適用しない。
   function renderPicture(){
+    if(isFlat2D())return;
     const lens=curScene()?.def.optics??VIDEO.optics;
 
     if(!lens||!(lens.blur>0&&lens.focus>0)||!renderer.capabilities.isWebGL2){
@@ -1636,6 +1637,223 @@ body.ctrl-hidden{cursor:none}
     key.position.copy(c).add(lights.keyDir.clone().multiplyScalar(r * 2.5));
     sc.left = -r; sc.right = r; sc.top = r; sc.bottom = -r; sc.near = 0.1; sc.far = r * 6;
     sc.updateProjectionMatrix();
+  }
+  // ----- 2Dアニメ用の部品（defineVideo の render:"2d" で使う。状態を持たず、再生時刻から毎回描く） -----
+  function color2d(c, fallback) {
+    if (c == null) return fallback;
+    return typeof c === 'number' ? '#' + ('000000' + (c >>> 0).toString(16)).slice(-6) : String(c);
+  }
+  // 2Dカメラ。depth は視差の強さ（0=遠景で動かない、1=主役、1より大きい=手前）。
+  function view2d(g, w, h, cam, depth, draw) {
+    cam = cam || {};
+    const k = depth == null ? 1 : Number(depth) || 0, cx = w / 2, cy = h / 2;
+    const zoom = Math.max(0.05, 1 + ((Number(cam.zoom) || 1) - 1) * k);
+    const px = cam.x == null ? cx : Number(cam.x) || 0, py = cam.y == null ? cy : Number(cam.y) || 0;
+    g.save();
+    try {
+      g.translate(cx, cy);
+      g.rotate((Number(cam.roll) || 0) * Math.PI / 180);
+      g.scale(zoom, zoom);
+      g.translate(-cx - (px - cx) * k, -cy - (py - cy) * k);
+      draw(g);
+    } finally { g.restore(); }
+  }
+  // 2D人物。足元の位置と身長（px）を基準に、口パク・まばたき・表情・歩行つきで描く。
+  function actor2d(g, castId, o) {
+    o = o || {};
+    const num = function (v, d) { return v == null || !isFinite(Number(v)) ? d : Number(v); };
+    const id = String(castId || '');
+    let seed = 0;
+    for (let i = 0; i < id.length; i++) seed = (seed * 31 + id.charCodeAt(i)) % 997;
+    const sc = curScene(), t = (sc ? sc.start : 0) + player.wall + seed * 0.37;
+    const x0 = num(o.x, 0), y0 = num(o.y, 0), size = Math.max(1, num(o.height, 400));
+    const hh = 1 / clamp(num(o.heads, 5.5), 2, 8.5), build = clamp(num(o.build, 1), 0.7, 1.4);
+    const turn = clamp(num(o.turn, 0), -1, 1), dir = turn < 0 ? -1 : 1;
+    const line = color2d(o.line, '#2a2024'), lw = 0.007 * clamp(num(o.lineWidth, 1), 0, 3);
+    const skin = color2d(o.skin, '#f6cfae'), hair = color2d(o.hair, '#3a2620');
+    const top = color2d(o.top, '#4b78a8'), bottom = color2d(o.bottom, '#2f3a4f'), shoes = color2d(o.shoes, '#2a2528');
+    const e = o.expression || {}, pose = o.pose || {}, gaze = o.gaze || [0, 0];
+    const smile = clamp(num(e.smile, 0), -1, 1), brow = clamp(num(e.brow, 0), -1, 1);
+    const tilt = clamp(num(e.tilt, 0), -1, 1), wide = clamp(num(e.wide, 0), -1, 1);
+    const speaking = !!id && ctx.state.speaker === id;
+    const talk = clamp(o.talk != null ? num(o.talk, 0) : (speaking ? 0.2 + 0.8 * Math.abs(Math.sin(t * 13) * Math.cos(t * 4.7)) : 0), 0, 1);
+    const open = Math.max(talk, clamp(num(e.jaw, 0), 0, 1));
+    const cycle = t % (3.1 + (seed % 7) * 0.2);
+    const blink = cycle < 0.17 ? Math.sin(cycle / 0.17 * Math.PI) : 0;
+    const rad = Math.PI / 180, legLen = (1 - hh) * 0.52, armLen = (1 - hh) * 0.42;
+    const phase = num(o.walk, 0), amt = o.walk == null ? 0 : clamp(num(o.walkAmount, 1), 0, 1);
+    const breath = Math.sin(t * 1.7) * 0.002;
+    const hipY = -legLen, shoulderY = -(1 - hh) + 0.035 + breath;
+    const sw = 0.112 * build * (1 - 0.18 * Math.abs(turn)), hw = 0.08 * build;
+
+    function angles(side, key, def) {
+      const p = Array.isArray(pose[key]) ? pose[key] : def;
+      return [side * num(p[0], 0) * rad, side * num(p[1], 0) * rad];
+    }
+    const legs = [-1, 1].map(function (side) {
+      const a = angles(side, side < 0 ? 'legLeft' : 'legRight', [2, 0]);
+      const p = phase + (side > 0 ? Math.PI : 0);
+      a[0] += dir * Math.sin(p) * 0.5 * amt;
+      a[1] -= dir * Math.max(0, Math.cos(p)) * 0.8 * amt;
+      return { side: side, a: a[0], b: a[1], reach: (Math.cos(a[0]) + Math.cos(a[0] + a[1])) * legLen / 2 };
+    });
+    // 低い方の足が常に地面に着くように、体の高さを合わせる。
+    const drop = legLen - Math.max(legs[0].reach, legs[1].reach);
+
+    function paint(fill, unit) {
+      if (fill) { g.fillStyle = fill; g.fill(); }
+      if (lw > 0) { g.lineWidth = lw / (unit || 1); g.strokeStyle = line; g.stroke(); }
+    }
+    function oval(x, y, rx, ry, fill, unit) {
+      g.beginPath();
+      g.ellipse(x, y, Math.max(0.0001, rx), Math.max(0.0001, ry), 0, 0, TAU);
+      if (unit === 0) { g.fillStyle = fill; g.fill(); } else paint(fill, unit);
+    }
+    function limb(x, y, a, b, len, width, color) {
+      const kx = x + Math.sin(a) * len / 2, ky = y + Math.cos(a) * len / 2;
+      const ex = kx + Math.sin(a + b) * len / 2, ey = ky + Math.cos(a + b) * len / 2;
+      for (let pass = 0; pass < 2; pass++) {
+        g.beginPath(); g.moveTo(x, y); g.lineTo(kx, ky); g.lineTo(ex, ey);
+        g.lineWidth = pass ? width : width + lw * 2;
+        g.strokeStyle = pass ? color : line;
+        g.stroke();
+      }
+      return [ex, ey];
+    }
+    function arm(side) {
+      const a = angles(side, side < 0 ? 'armLeft' : 'armRight', [12, -8]);
+      a[0] -= dir * Math.sin(phase + (side > 0 ? Math.PI : 0)) * 0.45 * amt;
+      const end = limb(side * sw * 0.9, shoulderY + 0.03, a[0], a[1], armLen, 0.044 * build, top);
+      oval(end[0], end[1], 0.025, 0.025, skin);
+    }
+    function headSpace(draw) {
+      g.save();
+      g.translate(0, -(1 - hh) + breath);
+      g.rotate(num(o.headTilt, 0) * rad + talk * Math.sin(t * 3.1) * 0.035);
+      g.translate(0, -hh / 2);
+      g.scale(hh / 2, hh / 2);
+      draw(hh / 2);
+      g.restore();
+    }
+
+    g.save();
+    try {
+      g.translate(x0, y0);
+      g.scale(size, size);
+      g.translate(0, drop);
+      g.lineCap = 'round'; g.lineJoin = 'round';
+      const style = o.hairStyle || 'short';
+      const backLen = style === 'long' ? 2.3 : style === 'bob' ? 0.95 : 0;
+      if (backLen) headSpace(function (u) {
+        g.beginPath();
+        g.moveTo(-0.97, -0.2);
+        g.bezierCurveTo(-1.1, -1.4, 1.1, -1.4, 0.97, -0.2);
+        g.lineTo(1.05, backLen);
+        g.quadraticCurveTo(0, backLen + 0.25, -1.05, backLen);
+        g.closePath();
+        paint(hair, u);
+      });
+      if (style === 'ponytail') headSpace(function (u) {
+        g.beginPath();
+        g.moveTo(-dir * 0.6, -0.65);
+        g.quadraticCurveTo(-dir * 1.9, -0.5, -dir * 1.45, 1.25);
+        g.quadraticCurveTo(-dir * 1.0, 0.5, -dir * 0.6, 0.1);
+        g.closePath();
+        paint(hair, u);
+      });
+      const far = Math.abs(turn) > 0.3 ? dir : 0;
+      if (far) arm(far);
+      legs.forEach(function (l) {
+        const end = limb(l.side * 0.036 * build, hipY, l.a, l.b, legLen, 0.058 * build, o.skirt ? skin : bottom);
+        oval(end[0] + turn * 0.018, end[1] - 0.012, 0.042, 0.02, shoes);
+      });
+      if (o.skirt) {
+        g.beginPath();
+        g.moveTo(-hw, hipY - 0.03); g.lineTo(hw, hipY - 0.03);
+        g.lineTo(hw * 1.65, hipY + 0.15); g.quadraticCurveTo(0, hipY + 0.18, -hw * 1.65, hipY + 0.15);
+        g.closePath();
+        paint(bottom);
+      }
+      limb(0, shoulderY + 0.02, Math.PI, 0, 0.07, 0.046, skin);
+      g.beginPath();
+      g.moveTo(-sw * 0.45, shoulderY - 0.018);
+      g.quadraticCurveTo(-sw, shoulderY - 0.012, -sw, shoulderY + 0.045);
+      g.lineTo(-hw, hipY + 0.022); g.lineTo(hw, hipY + 0.022);
+      g.lineTo(sw, shoulderY + 0.045);
+      g.quadraticCurveTo(sw, shoulderY - 0.012, sw * 0.45, shoulderY - 0.018);
+      g.quadraticCurveTo(0, shoulderY + 0.02, -sw * 0.45, shoulderY - 0.018);
+      g.closePath();
+      paint(top);
+
+      headSpace(function (u) {
+        const fx = turn * 0.28, spread = 0.38 * (1 - 0.2 * Math.abs(turn));
+        [-1, 1].forEach(function (s) { if (s !== far) oval(s * 0.87, 0.16, 0.12, 0.19, skin, u); });
+        g.beginPath();
+        g.moveTo(-0.87, -0.1);
+        g.bezierCurveTo(-0.92, -1.2, 0.92, -1.2, 0.87, -0.1);
+        g.bezierCurveTo(0.85, 0.55, 0.35 + fx * 0.3, 0.95, fx * 0.3, 1);
+        g.bezierCurveTo(-0.35 + fx * 0.3, 0.95, -0.85, 0.55, -0.87, -0.1);
+        g.closePath();
+        paint(skin, u);
+        if (o.blush !== false) [-1, 1].forEach(function (s) { oval(s * spread * 1.35 + fx, 0.43, 0.14, 0.075, 'rgba(235,105,95,.24)', 0); });
+        const eyeOpen = (1 - blink) * (1 + 0.3 * wide - 0.28 * Math.max(0, smile));
+        [-1, 1].forEach(function (s) {
+          const ex = s * spread + fx, ey = 0.14;
+          if (eyeOpen < 0.2) {
+            g.beginPath(); g.moveTo(ex - 0.15, ey); g.quadraticCurveTo(ex, ey + 0.08, ex + 0.15, ey);
+            g.lineWidth = 0.06; g.strokeStyle = line; g.stroke();
+            return;
+          }
+          const eh = 0.235 * eyeOpen;
+          g.save();
+          g.beginPath(); g.ellipse(ex, ey, 0.155, eh, 0, 0, TAU);
+          g.fillStyle = '#ffffff'; g.fill();
+          g.clip();
+          const ix = ex + clamp(num(gaze[0], 0), -1, 1) * 0.065, iy = ey + clamp(num(gaze[1], 0), -1, 1) * 0.07;
+          oval(ix, iy, 0.115, 0.185, color2d(o.iris, '#5a3a28'), 0);
+          oval(ix, iy, 0.055, 0.095, '#1b1418', 0);
+          oval(ix - 0.045, iy - 0.08, 0.036, 0.048, '#ffffff', 0);
+          g.restore();
+          g.beginPath(); g.moveTo(ex - 0.165, ey - eh * 0.45);
+          g.quadraticCurveTo(ex, ey - eh * 1.5, ex + 0.165, ey - eh * 0.45);
+          g.lineWidth = 0.055; g.strokeStyle = line; g.stroke();
+        });
+        g.beginPath(); g.moveTo(fx * 1.25, 0.38); g.lineTo(fx * 1.25 + dir * 0.035, 0.42);
+        g.lineWidth = 0.03; g.strokeStyle = line; g.stroke();
+        const mx = fx * 1.1, my = 0.64, mw = 0.19 + 0.06 * smile, corner = my - 0.07 * smile;
+        g.beginPath(); g.moveTo(mx - mw, corner);
+        g.quadraticCurveTo(mx, my + 0.08 * smile, mx + mw, corner);
+        if (open > 0.05) {
+          g.quadraticCurveTo(mx, my + 0.08 * smile + open * 0.5, mx - mw, corner);
+          g.closePath();
+          g.fillStyle = '#8c3038'; g.fill();
+        }
+        g.lineWidth = 0.04; g.strokeStyle = line; g.stroke();
+        if (style !== 'none') {
+          const shift = fx * 0.5;
+          g.beginPath();
+          g.moveTo(-0.95, 0.1);
+          g.bezierCurveTo(-1.12, -1.42, 1.12, -1.42, 0.95, 0.1);
+          g.lineTo(0.8, -0.28);
+          for (let i = 1; i <= 5; i++) {
+            const a = 0.8 - 1.6 * (i - 0.5) / 5, b = 0.8 - 1.6 * i / 5;
+            g.lineTo(a + shift, -0.2);
+            g.lineTo(b + (i < 5 ? shift : 0), i < 5 ? -0.46 : -0.28);
+          }
+          g.closePath();
+          paint(hair, u);
+        }
+        [-1, 1].forEach(function (s) {
+          const bx = s * spread + fx, by = -0.21 - 0.1 * brow;
+          g.beginPath();
+          g.moveTo(bx - s * 0.15, by - 0.09 * tilt);
+          g.quadraticCurveTo(bx, by - 0.06, bx + s * 0.16, by + 0.09 * tilt);
+          g.lineWidth = 0.055; g.strokeStyle = line; g.stroke();
+        });
+      });
+      [-1, 1].forEach(function (s) { if (s !== far) arm(s); });
+    } finally { g.restore(); }
+    return { x: x0, y: y0 + (drop - (1 - hh / 2)) * size, height: size };
   }
   // 2Dレイヤー用の文字描画（g は CanvasRenderingContext2D）。
   function drawText(g, text, x, y, o) {
@@ -4380,6 +4598,11 @@ body.ctrl-hidden{cursor:none}
     og.restore();
   }
   let globalDrawBroken = false;
+  // 2Dアニメ作品（render:"2d"）は3D描画を省き、背景色の上に draw の絵だけを重ねる。
+  let flatColor = '';
+  function isFlat2D() {
+    return !filmCPU && !!VIDEO && String(VIDEO.render || '').toLowerCase() === '2d';
+  }
   function composite(dt) {
     const s = curScene();
     const W = RES.w, H = RES.h;
@@ -4396,7 +4619,11 @@ body.ctrl-hidden{cursor:none}
   }
   function paintPicture(s,W,H) {
     picG.globalAlpha = 1; picG.globalCompositeOperation = 'source-over';
-    picG.drawImage(renderer.domElement, 0, 0, W, H);
+    if (isFlat2D()) {
+      if (!flatColor) flatColor = '#' + new T.Color(VIDEO.background != null ? VIDEO.background : 0x000000).getHexString();
+      picG.fillStyle = flatColor;
+      picG.fillRect(0, 0, W, H);
+    } else picG.drawImage(renderer.domElement, 0, 0, W, H);
     if (s) {
       if (typeof s.def.draw === 'function' && !s.broken.draw) {
         picG.save();
@@ -4579,7 +4806,7 @@ body.ctrl-hidden{cursor:none}
       P.scenes.forEach(function (s) { s.lines.forEach(function (l) { if (!cast[l.who] && l.who !== 'narrator') unknown.add(l.who); }); });
       actors.forEach(function (a) { if (a.cast && !cast[a.cast]) unknown.add(a.cast); });
       if (unknown.size) warn('cast に未登録の話者があります（' + Array.from(unknown).slice(0, 8).join(', ') + '）');
-      const noCam = P.scenes.filter(function (s) { return !s.def.camera && !VIDEO.camera; }).map(function (s) { return s.index + 1; });
+      const noCam = P.scenes.filter(function (s) { return !isFlat2D() && !s.def.camera && !VIDEO.camera; }).map(function (s) { return s.index + 1; });
       if (noCam.length) warn('カメラ（camera）の指定がないシーンがあります（' + noCam.join('・') + '）');
       const speakers = new Set();
       P.scenes.forEach(function (s) { s.lines.forEach(function (l) { if (l.who !== 'narrator') speakers.add(l.who); }); });
@@ -4663,6 +4890,7 @@ body.ctrl-hidden{cursor:none}
       garden: garden, outdoor: outdoor,
       fog: setFog, setBackground: setBackground, showOnly: showOnly, shadowArea: shadowArea,
       actor: actor, curve: performanceCurve, drawText: drawText, sound: soundApi(),
+      view2d: view2d, actor2d: actor2d,
       clamp: clamp, lerp: lerp, smooth: smooth, ease: ease, range: range
     };
   }
@@ -6411,6 +6639,51 @@ const HYBRID_CREATE_TEXT=[
 const NATIVE_PERSON_TEXT='・人物はC++で自作する。輪郭・目鼻・髪・衣服を曲面で造形する。成人男女、青年、子供の頭身、首、肩、腰、骨盤、手足、顔の比率を個人別に設計する。子供は成人の単純縮小を避ける。顔は高さごとの断面を三次曲線でつなぎ、眼窩、眉弓、鼻梁、鼻翼、頬骨、人中、上下唇、顎を連続した曲面で造形する。視線、まばたき、発話、表情、呼吸、歩幅を時刻から再現する。';
 // 全編C++（native）の新作で、Three.jsや人物APIに関する矛盾する行を除くための判定
 const NATIVE_STRIP_RE=/(?:Three\.js|THREE\.|BufferGeometry|portraitV[234]|ctx\.(?:actor|mesh|group|lathe|sky|camera|tube|extrude|instances|particles|showOnly|garden|outdoor)|camera\.shots|identity|hairStyle|人物例|V3の目の高さ|bodyは各倍率|髪の調整|Portrait Identity|■ 人物・俳優|共通API|生成例|表情例|smile は|身長は約|歩行例|発話中の口|既存人物を高精細化|^・a\.)/i;
+// 2Dアニメ作品（defineVideo の render:"2d"）の判定・補完・AI仕様
+function film2d(code){
+    return /(?:^|[{,])\s*["']?render["']?\s*:\s*["']2d["']/im.test(String(code||''));
+}
+// AIが render:"2d" を書き忘れた新作だけ補う。3Dの部品を使うコードは変更しない。
+function with2dFilm(code){
+    if(film2d(code)||/THREE|\.(?:actor|mesh|group|lathe|tube|extrude|instances|particles|sky|ground|label|garden)\s*\(/.test(code))return code;
+    return code.replace(/defineVideo\s*\(\s*\{/,head=>head+'\n  render: "2d",');
+}
+const ANIME2D_TEXT=[
+    '[描画方式: 2Dアニメ（3D・カメラ・人物に関する他の要件より優先）]',
+    '・先頭行は // OMNIMOTION_VIDEO_V1 の1行だけ。defineVideo の直下に render: "2d" を必ず書く。続きのパート（extendVideo）では、第1パートの指定を引き継ぐため書かない。',
+    '・背景・人物・小物・効果は、すべて各シーンの draw(ctx, g, w, h, t, scene) で Canvas 2D に描く。Three.js、ctx.actor、ctx.mesh、ctx.sky、ctx.particles などの3D機能は画面に出ないため使わない。camera の指定も不要。',
+    '・毎フレーム「背景色 → scene.draw → 共通の draw → grade → 場面転換 → titleCard → 帯 → 字幕」の順に合成される。解像度は 16:9 で1280×720。位置と大きさは w と h の比率で決める。',
+    '・draw は t の関数として書き、シークしても同じ絵になるようにする。前のフレームの値を積み上げない。Math.random を draw 内で使わず、雨・雪・紙吹雪などは番号と t から位置を計算する。',
+    '・共通の背景や小物の描画関数、配色、固定の配置データは setup(ctx) で ctx.data に入れて再利用する。',
+    '・使える ctx: ctx.data / ctx.state（speaker・line・sceneTime・progress など）/ ctx.TAU / ctx.clamp / ctx.lerp / ctx.smooth / ctx.ease / ctx.range / ctx.curve / ctx.drawText / ctx.sound / ctx.view2d / ctx.actor2d。',
+    '■ 2Dカメラ ctx.view2d(g, w, h, cam, depth, (g)=>{ 描画 })',
+    '・cam は { x, y, zoom, roll }。x, y は画面中央に映す位置（px。省略時は画面中央）、zoom は倍率、roll は度。',
+    '・depth は視差の強さ。空や遠景0〜0.2、中景0.4〜0.7、主役1、手前の葉や窓枠1.3〜1.8を目安に、同じ cam で奥から順に呼ぶ。移動やズームで端が切れないよう、各層は画面より広く描く。',
+    '・例: const cam={x:ctx.lerp(w*.45,w*.55,ctx.range(t,0,6,"inOut")),y:h*.5,zoom:1.1}; ctx.view2d(g,w,h,cam,.2,g=>D.hills(g,w,h)); ctx.view2d(g,w,h,cam,1,g=>{ctx.actor2d(g,"yui",{x:w*.5,y:h*.86,height:h*.6});});',
+    '・カット割りは t で cam を切り替える。全景、ミディアム、顔のアップを使い分け、動きには加減速をつける。',
+    '■ 2D人物 ctx.actor2d(g, castId, 設定) → { x, y, height }（x, y は顔の中心。アップの cam に使える）',
+    '・設定: x, y=足元の位置px、height=身長px、heads=頭身（既定5.5。子供3.5〜4.5、デフォルメ2.5〜3.5、大人6〜7）、build=体格0.7〜1.4、turn=顔と体の向き -1（左）〜1（右）。',
+    '・外見: skin, hair, iris, top, bottom, shoes, line（線の色）は CSS の色文字列。lineWidth=線の太さの倍率、hairStyle="short"|"bob"|"long"|"ponytail"|"none"、skirt=true、blush=false で頬の赤みなし。',
+    '・演技: expression={smile,brow,tilt,wide,jaw}（-1〜1、jaw は0〜1。tilt の正は困り眉・負は怒り眉）、gaze=[x,y]（-1〜1、yの正は下）、headTilt=度。',
+    '・ポーズ: pose={armLeft:[肩,肘],armRight:[肩,肘],legLeft:[股,膝],legRight:[股,膝]}。Left と Right は画面上の左右、単位は度、正の値は体の外側。例: 手を振る armRight:[130,30+15*Math.sin(t*8)]。',
+    '・歩行: walk=位相（ラジアン）、walkAmount=0〜1。1周期の移動距離は既定の頭身で約0.8×height×walkAmount。例: const d=t*h*.25; x:w*.2+d, turn:1, walk:d*ctx.TAU/(height*.8)。',
+    '・castId を cast の話者IDと一致させると、セリフ中に口が動く。まばたきと呼吸は自動。同じ人物の外見設定は ctx.data にまとめ、全シーンで同じ値を使う。',
+    '・眼鏡、帽子、持ち物、動物、乗り物、特徴的な衣装などは、作品専用の描画関数で追加する。主役の個性が必要なら人物全体を独自に描いてもよい。その場合も口パク（ctx.state.speaker）、まばたき、表情を付ける。',
+    '■ 2Dの品質要件',
+    '・配色は作品ごとに主色・補助色・差し色を決めて統一する。線の太さと色、影の向きも全シーンでそろえる。',
+    '・背景は空、遠景、中景、地面、前景の層に分け、建物や植物は曲線と細部で描く。単純な四角形や円を並べただけの絵にしない。',
+    '・塗りは基本色に影色とハイライトを重ねる。人物の足元には接地影を置き、時間帯に合う光と空気感を付ける。',
+    '・動きには予備動作、ため、余韻、伸び縮みを入れる。背景の雲、木の葉、明かりなども少しずつ動かし、止め絵にしない。',
+    '・g.save と g.restore を必ず対にする。g.filter と大きな shadowBlur は使わない。1フレームの描画命令は3000程度まで、グラデーションは数十個までを目安にする。',
+    '・grade は vignette:0〜0.15、grain:0 を基本とし、イラストの色を濁らせない。'
+].join('\n');
+const ANIME2D_STRIP_RE=/3D|OrbitControls|Landscape|^■ カメラ|^・(?:静止|移動|キーフレーム|周回): |camera を省略|ctx\.(?:mat|shadowArea|canvasTexture|lights|fog)|model を省略|三角形|俳優|lookAt/;
+// 共通の品質要件・実行仕様から、3D専用の説明を除く。
+function anime2dPromptText(text){
+    const start=text.indexOf('[写実的な3D映像'),end=text.indexOf('・2Dレイヤー:');
+    const body=start>=0&&end>start?text.slice(0,start)+text.slice(end):text;
+    return body.split('\n').filter(line=>!NATIVE_STRIP_RE.test(line)&&!ANIME2D_STRIP_RE.test(line)).join('\n');
+}
 function usesCppFrame(code){
     return /^\s*\/\/\s*OMNIMOTION_VIDEO_V1[ \t]*\r?\n[ \t]*\/\/\s*OMNIMOTION_CPP_SCENE_V1[ \t]*(?:\r?\n|$)/.test(code);
 }
@@ -6482,7 +6755,8 @@ const CREATE_MODES = Object.freeze({
         { value: 'longSplit', label: '長編\n（分割）', text: '全体で約5〜10分（1パート6〜8シーン、3〜6パートに分けて出力）', split: true }
     ],
     render: [
-        { value: 'hybrid', label: '🎥 GPU描画＋C++演出\n（高画質・人物モデル使用可）' },
+        { value: 'hybrid', label: '🎥 3D（GPU描画＋C++演出）\n標準・人物モデル使用可' },
+        { value: 'anime2d', label: '🎨 2Dアニメ\nイラスト調の手描き風' },
         { value: 'native', label: '🧮 全編C++\n（上級・CPU描画）' }
     ]
 });
@@ -6864,7 +7138,8 @@ function getAudienceTexts(code) {
             texts.push(NATIVE_PERSON_TEXT);
         }
     }
-    if(usesCppFrame(source))texts.push('GPU描画＋C++演出の作品。Three.js r128とLandscape V1を使用可能。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
+    if(film2d(source))texts.push(ANIME2D_TEXT);
+    else if(usesCppFrame(source))texts.push('GPU描画＋C++演出の作品。Three.js r128とLandscape V1を使用可能。全文再出力時は2行目の '+CPP_FRAME_LINE+' を維持する。パート追加や部分修正ではこの行を増減しない。');
     if (/\bcast\s*:/.test(source)) texts.push(PRESERVE_TEXT);
     if (/\bextendVideo\s*\(/.test(source)) texts.push(PART_SPEC_TEXT);
     if (hasBgmKey(source)) texts.push(BGM_TEXT);
@@ -7629,6 +7904,9 @@ function nativeQualityPromptText(text, native) {
 
 function nativeFilmQualityTexts(code) {
     const native = nativeFilm(code);
+    if (!native && film2d(code)) {
+        return { quality: anime2dPromptText(QUALITY_TEXT), runtime: anime2dPromptText(RUNTIME_SPEC_TEXT) };
+    }
     return {
         quality: nativeQualityPromptText(QUALITY_TEXT, native),
         runtime: nativeQualityPromptText(RUNTIME_SPEC_TEXT, native)
@@ -7640,6 +7918,7 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
     const aspect = findCreateChoice('aspect', options.aspect);
     const length = findCreateChoice('length', options.length);
     const native = findCreateChoice('render', options.render).value === 'native';
+    const anime2d = findCreateChoice('render', options.render).value === 'anime2d';
     return [
         'あなたは映画監督・脚本家・撮影監督・モーショングラフィックスデザイナーを兼ねるエンジニアです。OMNIMOTION 用の動画コードを一から作成してください。字幕とナレーション（話者ごとの声）がつき、映画のようなカメラワークと場面転換で見せるコードベースの動画です。',
         '[作りたい動画]\n' + (instruction.trim() || '身近な不思議を1つ選び、短編ドキュメンタリーとして楽しく学べる動画を作ってください。'),
@@ -7655,12 +7934,13 @@ function buildCreatePrompt(instruction, options = appState.createOptions) {
         length.split ? PART_SPEC_TEXT : '',
         length.split ? SPLIT_CREATE_TEXT : '',
         CREATE_OUTPUT_TEXT,
-        native ? NATIVE_SPEC : HYBRID_CREATE_TEXT,
+        native ? NATIVE_SPEC : anime2d ? ANIME2D_TEXT : HYBRID_CREATE_TEXT,
         native ? '独立性の高い場面は必要に応じ各sceneへcppSourceとcppを対で配置できる。共有時はdefineVideo直下で1組だけ。直接のオブジェクトと配列、JSON文字列またはその + 連結を使い、全体0始まりのシーン番号を維持。' : '',
         native ? NATIVE_PERSON_TEXT : '',
         FILE_OUTPUT_TEXT
     ].filter(Boolean).map(item=>{
-        if(!native||![MODE_TEXTS[mode],QUALITY_TEXT,RUNTIME_SPEC_TEXT].includes(item))return item;
+        if((!native&&!anime2d)||![MODE_TEXTS[mode],QUALITY_TEXT,RUNTIME_SPEC_TEXT].includes(item))return item;
+        if(anime2d)return anime2dPromptText(item);
         return nativeQualityPromptText(item,true);
     }).join('\n\n');
 }
@@ -8176,7 +8456,7 @@ function copyNewModelPrompt() {
         rememberCopiedPrompt(prompt);
         appState.nextReflectIsNew = true;
         appState.pendingCppCreation = true;
-        appState.pendingRenderMode = appState.createOptions.render === 'native' ? 'native' : 'hybrid';
+        appState.pendingRenderMode = appState.createOptions.render;
         appState.nextNewInstruction = instruction;
         afterPromptCopied(instruction);
     });
@@ -8204,7 +8484,7 @@ function copyPrimaryPrompt() {
     catch (error) { alert(error.message); return; }
     copyText(prompt, hasCode ? '修正指示をコピーしました' : '作成指示をコピーしました', () => {
         appState.pendingCppCreation = !hasCode;
-        if (!hasCode) appState.pendingRenderMode = appState.createOptions.render === 'native' ? 'native' : 'hybrid';
+        if (!hasCode) appState.pendingRenderMode = appState.createOptions.render;
         rememberCopiedPrompt(prompt);
         afterPromptCopied(instruction);
     });
@@ -9678,12 +9958,15 @@ function applyFullLegacy(code, raw) {
     if(creating&&!wantNative){
         if(nativeFilm(code)){
             openFixModal();
-            showFixError('「GPU描画＋C++演出」を選んだ新作に、全編C++の作品が返ってきました。先頭2行を // OMNIMOTION_VIDEO_V1 と '+CPP_FRAME_LINE+' にして、Three.jsとctx.actorで作り直すようAIに依頼してください。');
+            showFixError(appState.pendingRenderMode==='anime2d'
+                ?'「2Dアニメ」を選んだ新作に、全編C++の作品が返ってきました。defineVideo に render: "2d" を指定し、各シーンの draw で描くようAIに依頼してください。'
+                :'「3D（GPU描画＋C++演出）」を選んだ新作に、全編C++の作品が返ってきました。先頭2行を // OMNIMOTION_VIDEO_V1 と '+CPP_FRAME_LINE+' にして、Three.jsとctx.actorで作り直すようAIに依頼してください。');
             appState.nextReflectIsNew=treatAsNewRequested;
             appState.nextNewInstruction=newInstructionText;
             return false;
         }
-        code=withCppFrame(code);
+        if(appState.pendingRenderMode==='anime2d')code=with2dFilm(code);
+        if(!film2d(code))code=withCppFrame(code);
     }
     if(!nativeFilm(code)&&current.trim()&&!treatAsNew&&usesCppFrame(current))code=withCppFrame(code);
     appState.pendingCppCreation=false;
