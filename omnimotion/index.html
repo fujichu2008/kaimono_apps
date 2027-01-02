@@ -1658,6 +1658,35 @@ body.ctrl-hidden{cursor:none}
       draw(g);
     } finally { g.restore(); }
   }
+  // 2本の骨の関節位置を、付け根と先端の目標から求める。届かない目標では骨を伸ばさず、手前で止める。
+  // bend は下向きの手足で関節が出る向き（1=画面右、-1=画面左）。
+  function ik2d(x0, y0, x1, y1, upper, lower, bend) {
+    const l1 = Math.max(1e-6, Math.abs(Number(upper) || 0)), l2 = Math.max(1e-6, Math.abs(Number(lower) || 0));
+    const dx = x1 - x0, dy = y1 - y0, raw = Math.hypot(dx, dy), sum = l1 + l2;
+    const d = clamp(raw, Math.max(Math.abs(l1 - l2) * 1.02, sum * 0.12), sum * 0.9995);
+    const ux = raw > 1e-6 ? dx / raw : 0, uy = raw > 1e-6 ? dy / raw : 1;
+    const along = (l1 * l1 - l2 * l2 + d * d) / (2 * d), out = Math.sqrt(Math.max(0, l1 * l1 - along * along));
+    const s = bend < 0 ? -1 : 1;
+    return { x: x0 + ux * along + s * uy * out, y: y0 + uy * along - s * ux * out, ex: x0 + ux * d, ey: y0 + uy * d };
+  }
+  // 歩き・走りの1周期。右向き、脚の長さ=1で、接地中の足は地面に対して滑らない。
+  function gait2d(phase, o) {
+    o = o || {};
+    const run = !!o.run, amount = clamp(o.amount == null ? 1 : Number(o.amount) || 0, 0, 1);
+    const front = run ? 0.28 : 0.46, back = run ? -0.46 : -0.46, contact = run ? 0.36 : 0.5, lift = run ? 0.42 : 0.12;
+    const base = (((Number(phase) || 0) / TAU) % 1 + 1) % 1;
+    const hip = run ? 0.88 + 0.035 * Math.cos(2 * TAU * (base - 0.43)) : 0.935 - 0.06 * Math.cos(2 * TAU * base);
+    const legs = [], arms = [];
+    for (let i = 0; i < 2; i++) {
+      const u = (base + i * 0.5) % 1, ground = u < contact;
+      const v = ground ? 0 : (u - contact) / (1 - contact);
+      const x = ground ? lerp(front, back, u / contact) : lerp(back, front, smooth(v));
+      legs.push({ x: x * amount, y: ground ? 0 : lift * Math.sin(Math.PI * v) * amount, ground: ground });
+      const swing = Math.cos(TAU * u);
+      arms.push({ shoulder: -(run ? 40 : 22) * swing * amount, elbow: (run ? 85 : 14 - 8 * swing) * amount });
+    }
+    return { hip: lerp(0.999, hip, amount), legs: legs, arms: arms, travel: (front - back) / contact * amount };
+  }
   // 2D人物。足元の位置と身長（px）を基準に、口パク・まばたき・表情・歩行つきで描く。
   function actor2d(g, castId, o) {
     o = o || {};
@@ -1690,15 +1719,31 @@ body.ctrl-hidden{cursor:none}
       const p = Array.isArray(pose[key]) ? pose[key] : def;
       return [side * num(p[0], 0) * rad, side * num(p[1], 0) * rad];
     }
-    const legs = [-1, 1].map(function (side) {
+    // 手足1本分の点（付け根・関節・先端）を角度から求める。
+    function bent(x, y, a, b, len) {
+      const kx = x + Math.sin(a) * len / 2, ky = y + Math.cos(a) * len / 2;
+      return [x, y, kx, ky, kx + Math.sin(a + b) * len / 2, ky + Math.cos(a + b) * len / 2];
+    }
+    const gait = amt > 0 ? gait2d(phase, { run: o.gait === 'run', amount: amt }) : null;
+    const sideView = Math.abs(turn) > 0.3;
+    // 正面に近いほど、前後の振りを画面の横方向へ出さない。
+    const flat = clamp(Math.abs(turn) * 1.6, 0.2, 1);
+    const hands = {};
+    const legs = [-1, 1].map(function (side, i) {
+      const hx = side * 0.036 * build * (1 - 0.6 * Math.abs(turn));
+      if (gait) {
+        const f = gait.legs[i];
+        const k = ik2d(0, 0, f.x * dir * legLen, (gait.hip - f.y) * legLen, legLen / 2, legLen / 2, dir);
+        return { points: [hx, hipY, hx + k.x * flat, hipY + k.y, hx + k.ex * flat, hipY + k.ey], reach: 0 };
+      }
       const a = angles(side, side < 0 ? 'legLeft' : 'legRight', [2, 0]);
-      const p = phase + (side > 0 ? Math.PI : 0);
-      a[0] += dir * Math.sin(p) * 0.5 * amt;
-      a[1] -= dir * Math.max(0, Math.cos(p)) * 0.8 * amt;
-      return { side: side, a: a[0], b: a[1], reach: (Math.cos(a[0]) + Math.cos(a[0] + a[1])) * legLen / 2 };
+      // 膝は、横向きでは後ろへだけ曲げ、正面では真横へ大きく折れないようにする。
+      const knee = sideView ? -dir * Math.min(Math.abs(a[1]), 145 * rad) : clamp(a[1], -12 * rad, 12 * rad);
+      const points = bent(hx, hipY, a[0], knee, legLen);
+      return { points: points, reach: points[5] - hipY };
     });
     // 低い方の足が常に地面に着くように、体の高さを合わせる。
-    const drop = legLen - Math.max(legs[0].reach, legs[1].reach);
+    const drop = gait ? legLen * (1 - gait.hip) : legLen - Math.max(legs[0].reach, legs[1].reach);
 
     function paint(fill, unit) {
       if (fill) { g.fillStyle = fill; g.fill(); }
@@ -1709,22 +1754,39 @@ body.ctrl-hidden{cursor:none}
       g.ellipse(x, y, Math.max(0.0001, rx), Math.max(0.0001, ry), 0, 0, TAU);
       if (unit === 0) { g.fillStyle = fill; g.fill(); } else paint(fill, unit);
     }
-    function limb(x, y, a, b, len, width, color) {
-      const kx = x + Math.sin(a) * len / 2, ky = y + Math.cos(a) * len / 2;
-      const ex = kx + Math.sin(a + b) * len / 2, ey = ky + Math.cos(a + b) * len / 2;
+    function limbPoints(p, width, color) {
       for (let pass = 0; pass < 2; pass++) {
-        g.beginPath(); g.moveTo(x, y); g.lineTo(kx, ky); g.lineTo(ex, ey);
+        g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(p[2], p[3]); g.lineTo(p[4], p[5]);
         g.lineWidth = pass ? width : width + lw * 2;
         g.strokeStyle = pass ? color : line;
         g.stroke();
       }
-      return [ex, ey];
+      return [p[4], p[5]];
+    }
+    function limb(x, y, a, b, len, width, color) {
+      return limbPoints(bent(x, y, a, b, len), width, color);
     }
     function arm(side) {
-      const a = angles(side, side < 0 ? 'armLeft' : 'armRight', [12, -8]);
-      a[0] -= dir * Math.sin(phase + (side > 0 ? Math.PI : 0)) * 0.45 * amt;
-      const end = limb(side * sw * 0.9, shoulderY + 0.03, a[0], a[1], armLen, 0.044 * build, top);
+      const key = side < 0 ? 'armLeft' : 'armRight';
+      const ax = side * sw * 0.9, ay = shoulderY + 0.03;
+      const target = o.reach && o.reach[side < 0 ? 'left' : 'right'];
+      let p;
+      if (Array.isArray(target)) {
+        // 手の目標（draw と同じ座標のpx）へ伸ばす。肘は下がる側を選ぶ。
+        const tx = (num(target[0], x0) - x0) / size, ty = (num(target[1], y0) - y0) / size - drop;
+        const k1 = ik2d(ax, ay, tx, ty, armLen / 2, armLen / 2, 1), k2 = ik2d(ax, ay, tx, ty, armLen / 2, armLen / 2, -1);
+        const k = Math.abs(k1.y - k2.y) < 1e-4 ? (dir > 0 ? k2 : k1) : (k1.y > k2.y ? k1 : k2);
+        p = [ax, ay, k.x, k.y, k.ex, k.ey];
+      } else if (gait && !Array.isArray(pose[key])) {
+        const swing = gait.arms[side < 0 ? 0 : 1];
+        p = bent(ax, ay, side * 5 * rad + dir * swing.shoulder * rad * flat, dir * swing.elbow * rad * flat, armLen);
+      } else {
+        const a = angles(side, key, [12, -8]);
+        p = bent(ax, ay, a[0], clamp(a[1], -150 * rad, 150 * rad), armLen);
+      }
+      const end = limbPoints(p, 0.044 * build, top);
       oval(end[0], end[1], 0.025, 0.025, skin);
+      hands[side < 0 ? 'left' : 'right'] = [x0 + end[0] * size, y0 + (end[1] + drop) * size];
     }
     function headSpace(draw) {
       g.save();
@@ -1764,7 +1826,7 @@ body.ctrl-hidden{cursor:none}
       const far = Math.abs(turn) > 0.3 ? dir : 0;
       if (far) arm(far);
       legs.forEach(function (l) {
-        const end = limb(l.side * 0.036 * build, hipY, l.a, l.b, legLen, 0.058 * build, o.skirt ? skin : bottom);
+        const end = limbPoints(l.points, 0.058 * build, o.skirt ? skin : bottom);
         oval(end[0] + turn * 0.018, end[1] - 0.012, 0.042, 0.02, shoes);
       });
       if (o.skirt) {
@@ -1853,7 +1915,7 @@ body.ctrl-hidden{cursor:none}
       });
       [-1, 1].forEach(function (s) { if (s !== far) arm(s); });
     } finally { g.restore(); }
-    return { x: x0, y: y0 + (drop - (1 - hh / 2)) * size, height: size };
+    return { x: x0, y: y0 + (drop - (1 - hh / 2)) * size, height: size, hands: hands };
   }
   // 2Dレイヤー用の文字描画（g は CanvasRenderingContext2D）。
   function drawText(g, text, x, y, o) {
@@ -4890,7 +4952,7 @@ body.ctrl-hidden{cursor:none}
       garden: garden, outdoor: outdoor,
       fog: setFog, setBackground: setBackground, showOnly: showOnly, shadowArea: shadowArea,
       actor: actor, curve: performanceCurve, drawText: drawText, sound: soundApi(),
-      view2d: view2d, actor2d: actor2d,
+      view2d: view2d, actor2d: actor2d, ik2d: ik2d, gait2d: gait2d,
       clamp: clamp, lerp: lerp, smooth: smooth, ease: ease, range: range
     };
   }
@@ -6666,7 +6728,20 @@ const ANIME2D_TEXT=[
     '・外見: skin, hair, iris, top, bottom, shoes, line（線の色）は CSS の色文字列。lineWidth=線の太さの倍率、hairStyle="short"|"bob"|"long"|"ponytail"|"none"、skirt=true、blush=false で頬の赤みなし。',
     '・演技: expression={smile,brow,tilt,wide,jaw}（-1〜1、jaw は0〜1。tilt の正は困り眉・負は怒り眉）、gaze=[x,y]（-1〜1、yの正は下）、headTilt=度。',
     '・ポーズ: pose={armLeft:[肩,肘],armRight:[肩,肘],legLeft:[股,膝],legRight:[股,膝]}。Left と Right は画面上の左右、単位は度、正の値は体の外側。例: 手を振る armRight:[130,30+15*Math.sin(t*8)]。',
-    '・歩行: walk=位相（ラジアン）、walkAmount=0〜1。1周期の移動距離は既定の頭身で約0.8×height×walkAmount。例: const d=t*h*.25; x:w*.2+d, turn:1, walk:d*ctx.TAU/(height*.8)。',
+    '・歩行: walk=位相（ラジアン）、walkAmount=0〜1。1周期の移動距離は既定の頭身で約0.78×height×walkAmount。例: const d=t*h*.25; x:w*.2+d, turn:1, walk:d*ctx.TAU/(height*.78)。',
+    '・走り: gait:"run" を加える。1周期の移動距離は既定の頭身で約0.87×height。歩き・走りでは turn を進行方向へ0.6以上向け、pose の脚は指定しない。',
+    '・物を持つ・触る: reach={left:[x,y],right:[x,y]} で、手の目標位置を draw と同じpx座標で指定する。ハンドル、取っ手、つり革、机などは、物を描く座標と同じ値を渡す。戻り値の hands.left / hands.right は実際の手の位置。',
+    '■ 手足の動き（独自に描く人物にも必ず適用）',
+    '・ctx.ik2d(x0,y0,x1,y1,上の長さ,下の長さ,bend) → {x,y,ex,ey}。付け根と先端の目標から、関節(x,y)と実際の先端(ex,ey)を返す。bend は下向きの手足で関節が出る向き（1=画面右、-1=画面左）。膝は進行方向、垂らした腕の肘は進行方向の反対にする。',
+    '・ctx.gait2d(位相,{run:false,amount:1}) → {hip,legs:[{x,y,ground},{...}],arms:[{shoulder,elbow},{...}],travel}。右向き、脚の長さ=1の値。hip=地面から腰までの高さ、legs=足首の位置（xは腰から前、yは地面から上）、arms=度（真下が0、前が正）、travel=1周期の移動距離。',
+    '・独自人物の脚の例: const q=ctx.gait2d(d*ctx.TAU/(L*1.84)); const hy=groundY-q.hip*L; q.legs.forEach(f=>{const k=ctx.ik2d(hx,hy,hx+f.x*L*dir,groundY-f.y*L,L/2,L/2,dir); /* (hx,hy)→(k.x,k.y)→(k.ex,k.ey) を描く */}); Lは脚の長さ、dirは右向き1・左向き-1。1.84は歩きの travel、走りは約2.06。',
+    '・腕と脚を角度の sin だけで別々に動かさない。歩き・走りは gait2d、物に触れる手は ik2d で位置を決め、移動距離と位相を必ず一致させる。',
+    '・膝は進行方向の前へ出て、すねは後ろへ曲がる。逆向きや、正面の立ち姿で真横へ折れる膝は禁止。肘も後ろ側へ折らない。上腕と前腕、太ももとすねの長さは全フレームで一定にする。',
+    '・股関節は胴体の裾の内側に置き、太ももの丸い端や腰が胴体の後ろへはみ出さないようにする。肩も胴体の輪郭の内側に置く。',
+    '・立っている足は両方とも同じ地面の高さに着け、靴底と接地影を合わせる。脚を理由なく交差させない。走りで両足が浮くのは短い瞬間だけにする。',
+    '・腕と脚は左右逆に振る。走る腕は肘を約85度に曲げて体の横で前後に振り、両腕を同時に同じ側へ出さない。',
+    '・奥の腕と脚は胴体より先に、手前の腕と脚は胴体より後に描く。窓や扉の中の人物は、体と腕を同じ切り抜き範囲で描き、肩とつながらない腕の断片を残さない。',
+    '・ポーズの切り替えは0.25〜0.6秒かけて補間する。各シーンの開始・中間・終了で、関節の向き、手と物の接触、足の接地を座標で検算する。',
     '・castId を cast の話者IDと一致させると、セリフ中に口が動く。まばたきと呼吸は自動。同じ人物の外見設定は ctx.data にまとめ、全シーンで同じ値を使う。',
     '・眼鏡、帽子、持ち物、動物、乗り物、特徴的な衣装などは、作品専用の描画関数で追加する。主役の個性が必要なら人物全体を独自に描いてもよい。その場合も口パク（ctx.state.speaker）、まばたき、表情を付ける。',
     '■ 2Dの品質要件',
@@ -6718,6 +6793,7 @@ const INSTRUCTION_EXAMPLES = Object.freeze({
         { label: '🗣 会話を自然に', text: 'セリフをもっと自然な話し言葉にして、間や相づち、感情の変化を加えて' },
         { label: '🎭 人物を高精細化', text: 'GPU描画作品の主要人物をportraitV4へ移行。sex、stage、identity、bodyで成人男女、青年、子供の骨格、頭身、肩幅、腰幅、首、手足、顔立ちを作り分ける。肌、目、眉、鼻、唇、髪、衣装、小道具、指先を写実的に仕上げる。ctx.curveで視線、表情、重心、身振り、聞き手の反応に時間差と余韻をつける。eyeHeightとstrideLengthを用いて歩幅と移動、顔の高さとカメラを合わせる。既存の個性、話者ID、声、脚本、シーン構成とスマホ性能予算を守り、シークで演技を再現する。全編C++作品の場合は同じ造形方針をC++で実装する。' },
         { label: '💇 顔・髪型を個性化', text: '主要人物の顔と髪型を個人別に作り込んでください。portraitV2のidentityを活用し、人物ごとに骨格、顎、頬、目の大きさと間隔、眉、鼻、口、年齢感、髪型、毛流れ、分け目、ボリュームを変えてください。全員が同じ顔に見えないことを重視し、正面・斜め・横顔・後頭部でも自然な形状にしてください。同じ人物は全編で同じseedと設定を維持してください。必要なら独自の曲面造形も使ってください。脚本・音声・シーン構成・既存の演技と人物の基本的な設定は維持してください。' },
+        { label: '🦵 手足の動きを直す', text: '人物の手足の動きが不自然な場面を直して。全シーンの人物について、膝と肘の曲がる向き、手足の長さ、股関節と肩の位置、足の接地、手と物の接触、手前と奥の重なり、窓や扉での切り抜きを確認する。2Dアニメの作品では、歩き・走りを ctx.gait2d、手足の関節を ctx.ik2d で計算し直し、移動距離と足運びを一致させる。脚本・声・構図・人物の見た目は変えない。特に直したい場面: ' },
         { label: '⏱ テンポ改善', text: '冗長な部分を削り、見せ場に時間を使ってテンポよくして' },
         { label: '📱 軽量化', text: '見た目の品質を保ったまま、スマホでよりなめらかに再生できるよう軽量化して' },
         { label: '🎼 BGMを追加', text: '場面ごとの雰囲気に合わせて、abcjs のBGMを追加して。各シーンの感情・テンポ・場所に合わせ、独奏から8重奏までの最適な編成を選択してください。楽器ごとに独立した演奏パートを作り、同じ雰囲気の場面では同じ曲を続け、セリフの邪魔にならない音量にしてください。' },
