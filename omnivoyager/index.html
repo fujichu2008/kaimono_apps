@@ -2640,6 +2640,9 @@
     var p = {}, k;
     for (k in base) p[k] = base[k];
     if (over) for (k in over) p[k] = over[k];
+    // finish（表面の仕上げ）はThree.jsの材質設定ではないため、分けて扱う。
+    var finish = p.finish;
+    delete p.finish;
     ['color', 'emissive'].forEach(function (key) {
       if (p[key] != null && !(p[key] && p[key].isColor)) p[key] = new T.Color(p[key]);
     });
@@ -2648,6 +2651,7 @@
     var result = physical ? new T.MeshPhysicalMaterial(p) : new T.MeshStandardMaterial(p);
     if (result.onBeforeCompile === T.Material.prototype.onBeforeCompile) {
       result.onBeforeCompile = softenEmission;
+      if (finish) applyFinish(result, finish);
     }
     return result;
   }
@@ -2688,6 +2692,7 @@
     var pts = profile.map(function (p) { return new T.Vector2(Math.max(0, Number(p[0]) || 0), Number(p[1]) || 0); });
     var geo = new T.LatheGeometry(pts, o.segments || 64, o.phiStart || 0, o.phiLength || Math.PI * 2);
     orientAxis(geo, o.axis || 'y');
+    if (o.crease) geo = creaseGeometry(geo, o.crease === true ? 32 : o.crease);
     return mesh(geo, material, o);
   }
   function tube(points, radius, material, o) {
@@ -2844,6 +2849,484 @@
     else if (o.axis === 'x') geo.rotateY(Math.PI / 2);
     return mesh(geo, material, o);
   }
+  // ----- 精密部品（歯車・ねじ・ボルト・軸受・フランジ・ロフト・溶接ビード） -----
+  // 面の折れ目が指定角度より急な所だけ角を立て、緩い所はなめらかに見せる。
+  function creaseGeometry(geo, degrees) {
+    var g = geo.index ? geo.toNonIndexed() : geo;
+    var pos = g.attributes.position.array, count = pos.length / 9;
+    var limit = Math.cos((Number(degrees) || 35) * Math.PI / 180);
+    var face = new Float32Array(count * 4), normal = new Float32Array(pos.length);
+    var shared = new Map(), keys = new Array(count * 3), i, j, k, f;
+    for (f = 0; f < count; f++) {
+      i = f * 9;
+      var ax = pos[i + 3] - pos[i], ay = pos[i + 4] - pos[i + 1], az = pos[i + 5] - pos[i + 2];
+      var bx = pos[i + 6] - pos[i], by = pos[i + 7] - pos[i + 1], bz = pos[i + 8] - pos[i + 2];
+      var nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+      var size = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (size > 1e-14) { face[f * 4] = nx / size; face[f * 4 + 1] = ny / size; face[f * 4 + 2] = nz / size; face[f * 4 + 3] = size; }
+      for (k = 0; k < 3; k++) {
+        j = i + k * 3;
+        var key = Math.round(pos[j] * 1e5) + ',' + Math.round(pos[j + 1] * 1e5) + ',' + Math.round(pos[j + 2] * 1e5);
+        keys[f * 3 + k] = key;
+        if (face[f * 4 + 3] > 0) {
+          if (shared.has(key)) shared.get(key).push(f); else shared.set(key, [f]);
+        }
+      }
+    }
+    for (f = 0; f < count; f++) {
+      var fx = face[f * 4], fy = face[f * 4 + 1], fz = face[f * 4 + 2];
+      for (k = 0; k < 3; k++) {
+        var list = shared.get(keys[f * 3 + k]) || [], x = 0, y = 0, z = 0;
+        for (j = 0; j < list.length; j++) {
+          var q = list[j] * 4;
+          if (face[q] * fx + face[q + 1] * fy + face[q + 2] * fz < limit) continue;
+          x += face[q] * face[q + 3]; y += face[q + 1] * face[q + 3]; z += face[q + 2] * face[q + 3];
+        }
+        var len = Math.sqrt(x * x + y * y + z * z);
+        i = (f * 3 + k) * 3;
+        normal[i] = len ? x / len : 0; normal[i + 1] = len ? y / len : 1; normal[i + 2] = len ? z / len : 0;
+      }
+    }
+    g.setAttribute('normal', new T.BufferAttribute(normal, 3));
+    return g;
+  }
+  // 三角形の座標列から形状を作る。UVは面の向きに合わせた実寸座標にする。
+  function triangleGeometry(tri, degrees) {
+    var geo = new T.BufferGeometry();
+    geo.setAttribute('position', new T.Float32BufferAttribute(tri, 3));
+    geo = creaseGeometry(geo, degrees);
+    var n = geo.attributes.normal.array, uv = new Float32Array(tri.length / 3 * 2);
+    for (var i = 0; i < uv.length / 2; i++) {
+      var a = Math.abs(n[i * 3]), b = Math.abs(n[i * 3 + 1]), c = Math.abs(n[i * 3 + 2]);
+      uv[i * 2] = tri[i * 3 + (a > b && a > c ? 2 : 0)];
+      uv[i * 2 + 1] = tri[i * 3 + (b >= a && b > c ? 2 : 1)];
+    }
+    geo.setAttribute('uv', new T.BufferAttribute(uv, 2));
+    return geo;
+  }
+  function pushTri(out, a, b, c) { out.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]); }
+  // 同じ点数の輪を帯でつなぐ。輪はy軸まわりで、外壁を下から上へたどると表が外を向く。
+  function stitchRings(out, lower, upper) {
+    for (var i = 0; i < lower.length; i++) {
+      var j = (i + 1) % lower.length;
+      pushTri(out, lower[i], lower[j], upper[i]);
+      pushTri(out, lower[j], upper[j], upper[i]);
+    }
+  }
+  function yRing(count, radius, y) {
+    var list = [];
+    for (var i = 0; i < count; i++) {
+      var a = i / count * Math.PI * 2;
+      var r = typeof radius === 'function' ? radius(a) : radius;
+      list.push([r * Math.sin(a), typeof y === 'function' ? y(r) : y, r * Math.cos(a)]);
+    }
+    return list;
+  }
+  function positive(value, fallback, name) {
+    var n = value == null ? fallback : Number(value);
+    if (!(n > 0) || !Number.isFinite(n)) throw new Error(name + ' は0より大きい数値にしてください');
+    return n;
+  }
+  // インボリュート歯形の輪郭。歯（内歯車では歯溝）の中心が角度0にくる。
+  function gearOutline(z, m, outer, inner, alpha, gap, segments) {
+    var rp = m * z / 2, rb = rp * Math.cos(alpha), base = Math.PI / (2 * z) + Math.tan(alpha) - alpha + gap / (2 * rp);
+    function half(r) {
+      var a = Math.acos(Math.min(1, rb / r));
+      return Math.max(0.02 / z, base - (Math.tan(a) - a));
+    }
+    var flank = [], start = Math.max(inner, rb), i, t;
+    if (inner < rb) flank.push([inner, half(rb)]);
+    for (i = 0; i <= segments; i++) {
+      var r = start + (outer - start) * i / segments;
+      flank.push([r, half(r)]);
+    }
+    var pts = [];
+    for (t = 0; t < z; t++) {
+      var c = t / z * Math.PI * 2;
+      for (i = 0; i < flank.length; i++) pts.push([flank[i][0] * Math.cos(c - flank[i][1]), flank[i][0] * Math.sin(c - flank[i][1])]);
+      for (i = flank.length - 1; i >= 0; i--) pts.push([flank[i][0] * Math.cos(c + flank[i][1]), flank[i][0] * Math.sin(c + flank[i][1])]);
+    }
+    return pts;
+  }
+  function circlePoints(radius, count) {
+    var pts = [];
+    for (var i = 0; i < count; i++) pts.push([radius * Math.cos(i / count * Math.PI * 2), radius * Math.sin(i / count * Math.PI * 2)]);
+    return pts;
+  }
+  function gear(spec, material, o) {
+    spec = spec || {}; o = o || {};
+    var m = positive(spec.module, null, 'ctx.gear: module');
+    var z = Math.floor(positive(spec.teeth, null, 'ctx.gear: teeth'));
+    var width = positive(spec.width, m * 8, 'ctx.gear: width');
+    var internal = !!spec.internal;
+    if (z < (internal ? 16 : 6) || z > 240) throw new Error('ctx.gear: 歯数は外歯車6〜240、内歯車16〜240にしてください');
+    var alpha = clamp(Number(spec.pressureAngle) || 20, 14.5, 30) * Math.PI / 180;
+    var gap = (spec.backlash == null ? 0.04 : Math.max(0, Number(spec.backlash) || 0)) * m;
+    var segments = clamp(Math.floor(Number(spec.segments) || (z > 80 ? 3 : 5)), 2, 10);
+    var rp = m * z / 2, outline, holes = [];
+    if (internal) {
+      var rim = Math.max(rp + m * 2, Number(spec.outerRadius) || rp + m * 3.5);
+      outline = circlePoints(rim, 96);
+      holes.push(gearOutline(z, m, rp + m * 1.25, rp - m, alpha, gap, segments));
+    } else {
+      var root = rp - m * 1.25, bore = Number(spec.bore) || 0;
+      if (bore < 0 || bore >= root) throw new Error('ctx.gear: bore（穴の半径）は歯底より小さくしてください');
+      outline = gearOutline(z, m, rp + m, root, alpha, -gap, segments);
+      if (bore > 0) holes.push(circlePoints(bore, 40));
+    }
+    var result = chamferExtrude(outline, width, spec.chamfer == null ? m * 0.08 : spec.chamfer, material,
+      Object.assign({}, o, { holes: holes.concat(Array.isArray(o.holes) ? o.holes : []), center: true }));
+    result.geometry = creaseGeometry(result.geometry, 30);
+    result.userData.gear = { module: m, teeth: z, pitchRadius: rp, internal: internal };
+    return result;
+  }
+  // 相手の歯車の回転角を返す。directionは1枚目の中心から2枚目の中心への角度。
+  // 内歯車では、内歯車の中心から1枚目（外歯車）の中心への角度を指定する。
+  function gearPair(teeth1, teeth2, angle1, direction, internal) {
+    var ratio = teeth1 / teeth2, phi = Number(direction) || 0;
+    if (internal) return phi - (phi - angle1) * ratio;
+    return phi + Math.PI - Math.PI / teeth2 + (phi - angle1) * ratio;
+  }
+  // 台形に近い標準的なねじ山のらせん。下端が原点で、軸方向へ伸びる。
+  function thread(spec, material, o) {
+    spec = spec || {}; o = o || {};
+    var R = positive(spec.radius, null, 'ctx.thread: radius');
+    var L = positive(spec.length, null, 'ctx.thread: length');
+    var P = positive(spec.pitch, R * 0.25, 'ctx.thread: pitch');
+    var turns = L / P;
+    if (turns > 80) throw new Error('ctx.thread: 山数は80以下にしてください（pitchを大きくするかlengthを短くする）');
+    var depth = clamp(Number(spec.depth) || P * 0.613, 0, R * 0.6);
+    var seg = clamp(Math.floor(Number(spec.segments) || 24), 12, 48);
+    var phase = [0, 0.125, 0.4375, 0.6875];
+    function radiusAt(u) {
+      u -= Math.floor(u);
+      if (u < 0.125) return R;
+      if (u < 0.4375) return R - depth * (u - 0.125) / 0.3125;
+      if (u < 0.6875) return R - depth;
+      return R - depth * (1 - u) / 0.3125;
+    }
+    function point(row, s) {
+      var a = s / seg, y = clamp((Math.floor(row / 4) + phase[row % 4] - 1 + a) * P, 0, L);
+      var r = radiusAt(y / P - a), w = a * Math.PI * 2;
+      return [r * Math.sin(w), y, r * Math.cos(w)];
+    }
+    var tri = [], rows = (Math.ceil(turns) + 2) * 4, row, s;
+    for (row = 0; row < rows; row++) {
+      for (s = 0; s < seg; s++) {
+        var a = point(row, s), b = point(row, s + 1), c = point(row + 1, s + 1), d = point(row + 1, s);
+        if (a[1] === L && b[1] === L || c[1] === 0 && d[1] === 0) continue;
+        pushTri(tri, a, b, d); pushTri(tri, b, c, d);
+      }
+    }
+    [0, L].forEach(function (y) {
+      for (s = 0; s < seg; s++) {
+        var p = [s, s + 1].map(function (v) {
+          var r = radiusAt(y / P - v / seg), w = v / seg * Math.PI * 2;
+          return [r * Math.sin(w), y, r * Math.cos(w)];
+        });
+        if (y) pushTri(tri, [0, y, 0], p[0], p[1]); else pushTri(tri, [0, y, 0], p[1], p[0]);
+      }
+    });
+    return mesh(orientAxis(triangleGeometry(tri, 35), o.axis || 'y'), material, o);
+  }
+  // ボルト1本の形状。原点が座面で、頭は+y、軸は-yへ伸びる。
+  function boltGeometry(d, length, head, washer) {
+    var tri = [], N = 24, y0 = 0;
+    function disc(ring, up) {
+      var c = [0, ring[0][1], 0];
+      for (var i = 0; i < ring.length; i++) {
+        var j = (i + 1) % ring.length;
+        if (up) pushTri(tri, c, ring[i], ring[j]); else pushTri(tri, c, ring[j], ring[i]);
+      }
+    }
+    function hexRadius(flat) {
+      return function (a) {
+        var step = Math.PI / 3, w = a - Math.round(a / step) * step;
+        return flat / 2 / Math.cos(w);
+      };
+    }
+    if (washer) {
+      y0 = d * 0.15;
+      var w0 = yRing(N, d * 1.05, 0), w1 = yRing(N, d * 1.05, y0);
+      disc(w0, false); stitchRings(tri, w0, w1); disc(w1, true);
+    }
+    if (head === 'socket') {
+      var top = y0 + d, c = d * 0.08, s0 = yRing(N, d * 0.75, y0), s1 = yRing(N, d * 0.75, top - c);
+      var s2 = yRing(N, d * 0.75 - c, top), h0 = yRing(N, hexRadius(d * 0.8), top), h1 = yRing(N, hexRadius(d * 0.8), top - d * 0.5);
+      disc(s0, false); stitchRings(tri, s0, s1); stitchRings(tri, s1, s2); stitchRings(tri, s2, h0); stitchRings(tri, h0, h1); disc(h1, true);
+    } else {
+      // 六角の角を円すいで面取りし、側面の上端に実物と同じ弧を作る。
+      var high = y0 + d * (head === 'nut' ? 0.8 : 0.65), flat = d * 1.6, rc = flat * 0.475;
+      var b0 = yRing(N, hexRadius(flat), y0);
+      var b1 = yRing(N, hexRadius(flat), function (r) { return high - (r - rc) * 0.577; });
+      var b2 = yRing(N, rc, high);
+      disc(b0, false); stitchRings(tri, b0, b1); stitchRings(tri, b1, b2); disc(b2, true);
+      if (head === 'nut') {
+        var n0 = yRing(N, d * 0.5, high), n1 = yRing(N, d * 0.5, high + d * 0.2), n2 = yRing(N, d * 0.42, high + d * 0.28);
+        stitchRings(tri, n0, n1); stitchRings(tri, n1, n2); disc(n2, true);
+      }
+    }
+    if (length > 0) {
+      var e0 = yRing(12, d * 0.42, -length), e1 = yRing(12, d * 0.5, -length + Math.min(d * 0.08, length * 0.5)), e2 = yRing(12, d * 0.5, 0);
+      disc(e0, false); stitchRings(tri, e0, e1); stitchRings(tri, e1, e2);
+    }
+    return triangleGeometry(tri, 32);
+  }
+  function bolts(list, spec, material, o) {
+    spec = spec || {}; o = o || {};
+    var d = positive(spec.size, null, 'ctx.bolts: size');
+    var head = ['hex', 'socket', 'nut'].indexOf(spec.head) >= 0 ? spec.head : 'hex';
+    var geo = boltGeometry(d, Math.max(0, Number(spec.length) || 0), head, !!spec.washer);
+    var axis = String(spec.axis || o.axis || 'y');
+    if (axis.charAt(0) === '-') { geo.rotateX(Math.PI); axis = axis.slice(1); }
+    return instances(orientAxis(geo, axis), material, list, o);
+  }
+  // 転がり軸受。内輪・外輪・保持器を別々に回せる。中心が原点。
+  function bearing(spec, material, o) {
+    spec = spec || {}; o = o || {};
+    var ri = positive(spec.inner, null, 'ctx.bearing: inner'), ro = positive(spec.outer, null, 'ctx.bearing: outer');
+    if (ro <= ri) throw new Error('ctx.bearing: outer は inner より大きくしてください');
+    var axis = o.axis || 'z', W = positive(spec.width, (ro - ri) * 0.8, 'ctx.bearing: width'), w = W / 2;
+    var roller = spec.type === 'roller', dm = (ri + ro) / 2, b = Math.min((ro - ri) * 0.3, W * 0.4);
+    var land = b * 0.57, c = Math.min(W, ro - ri) * 0.05, groove = [], i;
+    if (roller) groove = [[w * 0.8, land], [w * 0.8, b], [-w * 0.8, b], [-w * 0.8, land]];
+    else {
+      var g = b * 1.04, edge = Math.acos((land + g - b) / g);
+      for (i = 0; i <= 12; i++) { var a = edge * (1 - i / 6); groove.push([g * Math.sin(a), g * Math.cos(a) - (g - b)]); }
+    }
+    var ring1 = [[ri, -w + c], [ri + c, -w], [dm - land, -w]], ring2 = [[ro - c, -w], [ro, -w + c], [ro, w - c], [ro - c, w], [dm + land, w]];
+    groove.slice().reverse().forEach(function (p) { ring1.push([dm - p[1], p[0]]); });
+    ring1.push([dm - land, w], [ri + c, w], [ri, w - c], [ri, -w + c]);
+    groove.forEach(function (p) { ring2.push([dm + p[1], p[0]]); });
+    ring2.push([dm + land, -w], [ro - c, -w]);
+    var unit = group(o), steel = material || mat('polished', { roughness: 0.2 });
+    var inner = lathe(ring1, steel, { axis: axis, parent: unit, crease: 32 });
+    var outer = lathe(ring2, steel, { axis: axis, parent: unit, crease: 32 });
+    var cage = group({ parent: unit });
+    var max = Math.floor(Math.PI / Math.asin(Math.min(1, b / dm)));
+    var count = clamp(Math.floor(Number(spec.count) || max * 0.74), 3, Math.max(3, max));
+    var body = roller ? orientAxis(new T.CylinderGeometry(b, b, w * 1.56, 20), axis) : new T.SphereGeometry(b, 20, 14);
+    instances(body, mat('polished', { roughness: 0.08 }), ring(count, dm, { axis: axis }), { parent: cage });
+    var t = b * 0.13, cw = roller ? w * 0.9 : Math.min(w * 0.9, b * 0.72);
+    lathe([[dm - t, -cw], [dm + t, -cw], [dm + t, cw], [dm - t, cw], [dm - t, -cw]],
+      spec.cageMaterial || mat('brass'), { axis: axis, parent: cage, crease: 32 });
+    unit.userData.bearing = { inner: inner, outer: outer, cage: cage, cageRatio: 0.5 * (1 - b / dm) };
+    return unit;
+  }
+  // 管フランジ。背面が原点、合わせ面が+軸方向。首は-軸方向へ伸びる。
+  function flange(spec, material, o) {
+    spec = spec || {}; o = o || {};
+    var ri = positive(spec.inner, null, 'ctx.flange: inner'), ro = positive(spec.outer, null, 'ctx.flange: outer');
+    if (ro <= ri) throw new Error('ctx.flange: outer は inner より大きくしてください');
+    var axis = o.axis || 'y', t = positive(spec.thickness, (ro - ri) * 0.35, 'ctx.flange: thickness');
+    var wall = clamp(Number(spec.wall) || (ro - ri) * 0.22, 0, (ro - ri) * 0.6), c = Math.min(t, ro - ri) * 0.08;
+    var neck = Math.max(0, Number(spec.neck) || 0), face = Math.max(0, spec.raised == null ? t * 0.08 : Number(spec.raised) || 0);
+    var pcd = Number(spec.boltCircle) || ri + wall + (ro - ri - wall) * 0.55;
+    var n = spec.bolts == null ? 8 : Math.max(0, Math.floor(Number(spec.bolts) || 0));
+    var size = Number(spec.boltSize) || (ro - ri - wall) * 0.3;
+    var rf = clamp(pcd - size * 0.9, ri + wall * 0.5, ro - c * 2);
+    var pts = neck > 0 ? [[ri, -neck], [ri + wall, -neck], [ri + wall * 1.35, 0]] : [[ri, 0]];
+    pts.push([ro - c, 0], [ro, c], [ro, t - c], [ro - c, t]);
+    if (face > 0) pts.push([rf, t], [rf, t + face], [ri, t + face]); else pts.push([ri, t]);
+    pts.push(pts[0].slice());
+    var unit = group(o), body = lathe(pts, material, { axis: axis, parent: unit, crease: 32 }), heads = null;
+    if (n > 0) heads = bolts(ring(n, pcd, { axis: axis, phase: Math.PI / n }),
+      { size: size, length: t + face, head: spec.head, washer: spec.washer !== false, axis: '-' + axis },
+      spec.boltMaterial || mat('steel'), { parent: unit });
+    unit.userData.flange = { body: body, bolts: heads, boltCircle: pcd, faceAt: t + face };
+    return unit;
+  }
+  // 断面を順につないだ曲面。翼・ブレード・胴体・ダクトなど、形が途中で変わる部品に使う。
+  function loft(sections, material, o) {
+    o = o || {};
+    if (!Array.isArray(sections) || sections.length < 2) throw new Error('ctx.loft: 断面を2つ以上指定してください');
+    var same = sections.every(function (s) { return s && Array.isArray(s.points) && s.points.length === sections[0].points.length; });
+    var count = same ? sections[0].points.length : clamp(Math.floor(Number(o.segments) || 48), 8, 128);
+    var loops = sections.map(function (s) {
+      if (!s || !Array.isArray(s.points) || s.points.length < 3) throw new Error('ctx.loft: points は3点以上の [[x,y],...] にしてください');
+      var p = s.points.map(function (q) { return [Number(q[0]) || 0, Number(q[1]) || 0]; }), area = 0, i;
+      for (i = 0; i < p.length; i++) { var q = p[(i + 1) % p.length]; area += p[i][0] * q[1] - q[0] * p[i][1]; }
+      if (area < 0) p = p.map(function (v, k) { return p[(p.length - k) % p.length]; });
+      if (!same) p = resampleLoop(p, count);
+      var k = s.scale == null ? 1 : Number(s.scale) || 0, a = Number(s.twist) || 0, off = s.offset || [0, 0];
+      return { at: Number(s.at) || 0, points: p.map(function (v) {
+        return [(v[0] * Math.cos(a) - v[1] * Math.sin(a)) * k + off[0], (v[0] * Math.sin(a) + v[1] * Math.cos(a)) * k + off[1]];
+      }) };
+    }).sort(function (a, b) { return a.at - b.at; });
+    var steps = o.smooth === false || loops.length < 3 ? 1 : clamp(Math.floor(Number(o.steps) || 6), 1, 24), rows = [];
+    for (var i = 0; i < loops.length - 1; i++) {
+      for (var s = 0; s < steps; s++) rows.push(loftRow(loops, i, s / steps));
+    }
+    rows.push(loftRow(loops, loops.length - 2, 1));
+    var tri = [], r, j;
+    for (r = 0; r < rows.length - 1; r++) for (j = 0; j < count; j++) {
+      var n = (j + 1) % count;
+      pushTri(tri, rows[r][j], rows[r][n], rows[r + 1][j]);
+      pushTri(tri, rows[r][n], rows[r + 1][n], rows[r + 1][j]);
+    }
+    if (o.caps !== false) [0, rows.length - 1].forEach(function (index) {
+      var row = rows[index];
+      T.ShapeUtils.triangulateShape(row.map(function (p) { return new T.Vector2(p[0], p[1]); }), []).forEach(function (f) {
+        if (index) pushTri(tri, row[f[0]], row[f[1]], row[f[2]]); else pushTri(tri, row[f[0]], row[f[2]], row[f[1]]);
+      });
+    });
+    var geo = triangleGeometry(tri, Number(o.crease) || 35);
+    if (o.axis === 'y') geo.rotateX(-Math.PI / 2);
+    else if (o.axis === 'x') geo.rotateY(Math.PI / 2);
+    return mesh(geo, material, o);
+  }
+  function resampleLoop(p, count) {
+    var at = [0], i, k = 0, out = [];
+    for (i = 0; i < p.length; i++) { var q = p[(i + 1) % p.length]; at.push(at[i] + Math.hypot(q[0] - p[i][0], q[1] - p[i][1])); }
+    for (i = 0; i < count; i++) {
+      var d = at[p.length] * i / count;
+      while (k < p.length - 1 && at[k + 1] <= d) k++;
+      var a = p[k], b = p[(k + 1) % p.length], t = (d - at[k]) / Math.max(1e-12, at[k + 1] - at[k]);
+      out.push([lerp(a[0], b[0], t), lerp(a[1], b[1], t)]);
+    }
+    return out;
+  }
+  // 断面の間を、断面位置の間隔を考慮した三次曲線で補間する。
+  function loftRow(loops, i, t) {
+    var a = loops[i], b = loops[i + 1], p = loops[i - 1], n = loops[i + 2], h = b.at - a.at;
+    var t2 = t * t, t3 = t2 * t, at = lerp(a.at, b.at, t);
+    return a.points.map(function (v, j) {
+      var w = b.points[j], out = [0, 0, at];
+      for (var k = 0; k < 2; k++) {
+        var slope = h ? (w[k] - v[k]) / h : 0;
+        var s0 = p && b.at > p.at ? (w[k] - p.points[j][k]) / (b.at - p.at) : slope;
+        var s1 = n && n.at > a.at ? (n.points[j][k] - v[k]) / (n.at - a.at) : slope;
+        out[k] = h ? (2 * t3 - 3 * t2 + 1) * v[k] + (t3 - 2 * t2 + t) * h * s0 + (3 * t2 - 2 * t3) * w[k] + (t3 - t2) * h * s1 : lerp(v[k], w[k], t);
+      }
+      return out;
+    });
+  }
+  // 溶接ビード。波形の間隔は太さに合わせて自動で決める。
+  function weld(points, radius, material, o) {
+    o = Object.assign({}, o);
+    if (!Array.isArray(points) || points.length < 2) throw new Error('ctx.weld: 点を2つ以上指定してください');
+    var r = positive(radius, 0.012, 'ctx.weld: radius'), length = 0, prev = null;
+    (o.closed ? points.concat([points[0]]) : points).forEach(function (p) {
+      var v = toV3(p, new V3());
+      if (prev) length += v.distanceTo(prev);
+      prev = v;
+    });
+    var waves = clamp(Math.round(length / (r * 0.8)), 2, 120);
+    if (!o.tubularSegments) o.tubularSegments = waves * 4;
+    if (!o.radialSegments) o.radialSegments = 8;
+    return tube(points, function (t) { return r * (0.86 + 0.14 * Math.abs(Math.sin(Math.PI * waves * t))); },
+      material || mat('steel', { color: 0x918b84, roughness: 0.46 }), o);
+  }
+
+  // ----- 表面の仕上げ（鋳肌・ヘアライン・切削目・塗装のゆず肌） -----
+  // 形状の実寸座標から凹凸を求めるため、UVの有無や向きに左右されず、三角形も増えない。
+  // tile=模様1枚の大きさ、height=凹凸の深さ、rough・tint=粗さと明るさのむら。
+  var FINISHES = {
+    cast: { kind: 0, mask: [1, 0, 0], tile: 0.5, height: 0.003, rough: 0.3, tint: 0.2 },
+    paint: { kind: 0, mask: [0, 0, 1], tile: 0.5, height: 0.0003, rough: 0.06, tint: 0 },
+    brushed: { kind: 1, mask: [0, 1, 0], tile: 0.35, height: 0.00045, rough: 0.3, tint: 0.1 },
+    turned: { kind: 2, mask: [0, 1, 0], tile: 0.45, height: 0.0007, rough: 0.2, tint: 0.08 }
+  };
+  var finishTexture = null;
+  function getFinishTexture() {
+    if (finishTexture) return finishTexture;
+    var S = 256, data = new Uint8Array(S * S * 4), seed = 7;
+    function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+    // 端がつながる値ノイズ。
+    function layer(cells) {
+      var grid = new Float32Array(cells * cells), i;
+      for (i = 0; i < grid.length; i++) grid[i] = rnd();
+      return function (x, y) {
+        var u = x * cells / S, v = y * cells / S, a = Math.floor(u), b = Math.floor(v);
+        var s = smooth(u - a), t = smooth(v - b), c = (a + 1) % cells, d = (b + 1) % cells;
+        return lerp(lerp(grid[b * cells + a], grid[b * cells + c], s), lerp(grid[d * cells + a], grid[d * cells + c], s), t);
+      };
+    }
+    var n16 = layer(16), n40 = layer(40), n72 = layer(72), n128 = layer(128), n32 = layer(32);
+    for (var y = 0; y < S; y++) for (var x = 0; x < S; x++) {
+      var i = (y * S + x) * 4;
+      data[i] = 255 * (n16(x, y) * 0.22 + n40(x, y) * 0.33 + n72(x, y) * 0.3 + n128(x, y) * 0.15);
+      data[i + 1] = 255 * (n128(x, y) * 0.65 + n32(x, y) * 0.35);
+      data[i + 2] = 255 * n40(x, y);
+      data[i + 3] = 255;
+    }
+    var tex = new T.DataTexture(data, S, S, T.RGBAFormat);
+    tex.wrapS = tex.wrapT = T.RepeatWrapping;
+    tex.magFilter = T.LinearFilter;
+    tex.minFilter = T.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+    tex.needsUpdate = true;
+    finishTexture = tex;
+    return tex;
+  }
+  var FINISH_VERT = [
+    'vOvPos = position * vec3(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz), length(modelMatrix[2].xyz));',
+    '#ifdef USE_INSTANCING',
+    '  vOvPos *= vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));',
+    '#endif',
+    'vOvNor = normal;'
+  ].join('\n');
+  var FINISH_HEAD = [
+    'varying vec3 vOvPos; varying vec3 vOvNor;',
+    'uniform sampler2D uOvMap; uniform vec4 uOvFinish; uniform vec3 uOvMask; uniform vec3 uOvAxis; uniform float uOvKind;',
+    'float ovHeight(vec3 p, vec3 g, float cap) {',
+    '  float along = dot(p, uOvAxis);',
+    '  vec3 q = p - uOvAxis * along;',
+    '  vec2 uv;',
+    '  if (uOvKind > 1.5) uv = vec2(0.37, cap > 0.5 ? length(q) : along);',
+    '  else if (uOvKind > 0.5) uv = dot(g, uOvAxis) > 0.5',
+    '    ? vec2(dot(q, uOvAxis.yzx) * 0.03, dot(q, uOvAxis.zxy))',
+    '    : vec2(along * 0.03, dot(q, vec3(1.0) - g));',
+    '  else uv = g.x > 0.5 ? p.yz : (g.y > 0.5 ? p.zx : p.xy);',
+    '  return dot(texture2D(uOvMap, uv * uOvFinish.x).rgb, uOvMask);',
+    '}'
+  ].join('\n');
+  var FINISH_ROUGH = [
+    'vec3 ovN = abs(normalize(vOvNor));',
+    'vec3 ovG = ovN.x >= ovN.y && ovN.x >= ovN.z ? vec3(1.0, 0.0, 0.0) : (ovN.y >= ovN.z ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));',
+    'float ovCap = step(0.7, dot(ovN, uOvAxis));',
+    'float ovH = ovHeight(vOvPos, ovG, ovCap);',
+    'roughnessFactor = clamp(roughnessFactor + (ovH - 0.5) * uOvFinish.z, 0.04, 1.0);',
+    'diffuseColor.rgb *= 1.0 + (ovH - 0.5) * uOvFinish.w;'
+  ].join('\n');
+  var FINISH_NORMAL = [
+    'vec2 ovD = vec2(ovHeight(vOvPos + dFdx(vOvPos), ovG, ovCap), ovHeight(vOvPos + dFdy(vOvPos), ovG, ovCap)) - ovH;',
+    'vec3 ovX = dFdx(vViewPosition), ovY = dFdy(vViewPosition);',
+    'vec3 ovR1 = cross(ovY, normal), ovR2 = cross(normal, ovX);',
+    'float ovDet = dot(ovX, ovR1);',
+    'if (abs(ovDet) > 1e-14) normal = normalize(normal + (ovD.x * ovR1 + ovD.y * ovR2) * uOvFinish.y / ovDet);'
+  ].join('\n');
+  function finishKey() { return 'omnivoyager-finish-v1'; }
+  function finishCapKey() { return 'omnivoyager-finish-cap-v1'; }
+  function applyFinish(material, value) {
+    var o = typeof value === 'object' ? value : { type: value };
+    var type = String(o.type || '');
+    if (!Object.prototype.hasOwnProperty.call(FINISHES, type)) { console.warn('ctx.mat: 未対応の finish です: ' + type); return; }
+    var f = FINISHES[type], tile = f.tile * clamp(Number(o.scale) || 1, 0.05, 20);
+    var k = clamp(o.strength == null ? 1 : Number(o.strength) || 0, 0, 3);
+    var axis = o.axis === 'x' ? new V3(1, 0, 0) : (o.axis === 'z' ? new V3(0, 0, 1) : new V3(0, 1, 0));
+    var uniforms = {
+      uOvMap: { value: getFinishTexture() },
+      uOvFinish: { value: new T.Vector4(1 / tile, f.height * tile / f.tile * k, f.rough * k, f.tint * k) },
+      uOvMask: { value: new V3(f.mask[0], f.mask[1], f.mask[2]) },
+      uOvAxis: { value: axis }, uOvKind: { value: f.kind }
+    };
+    material.__ovFinish = function (shader) {
+      softenEmission(shader);
+      Object.keys(uniforms).forEach(function (name) { shader.uniforms[name] = uniforms[name]; });
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vOvPos; varying vec3 vOvNor;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + FINISH_VERT);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\n' + FINISH_HEAD)
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n' + FINISH_ROUGH)
+        .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + FINISH_NORMAL);
+    };
+    material.onBeforeCompile = material.__ovFinish;
+    material.customProgramCacheKey = finishKey;
+  }
+
   // 流れの経路を等間隔の座標表にする。毎フレームの曲線計算を省き、見た目は変えない。
   function makeFlowTable(curve, pointCount) {
     var size = clamp(pointCount * 64, 256, 2048);
@@ -3239,11 +3722,18 @@
     if (!capU || !m || !m.isMeshStandardMaterial || m.wireframe) return false;
     if (!m.userData || m.userData.__capInstalled || m.userData.__overlay) return false;
     var lit = m.onBeforeCompile === softenEmission;
-    if (!lit && m.onBeforeCompile !== T.Material.prototype.onBeforeCompile) return false;
+    var finish = m.__ovFinish && m.onBeforeCompile === m.__ovFinish ? m.__ovFinish : null;
+    if (!lit && !finish && m.onBeforeCompile !== T.Material.prototype.onBeforeCompile) return false;
     var origTransparent = m.userData.__orig ? m.userData.__orig.transparent : m.transparent;
     if (origTransparent) return false;
-    m.onBeforeCompile = lit ? litCapCompile : capOnBeforeCompile;
-    m.customProgramCacheKey = lit ? litCapKey : capCacheKey;
+    if (finish) {
+      // 表面の仕上げと切り口の塗りつぶしを両立させる。
+      m.onBeforeCompile = function (shader) { finish(shader); capOnBeforeCompile(shader); };
+      m.customProgramCacheKey = finishCapKey;
+    } else {
+      m.onBeforeCompile = lit ? litCapCompile : capOnBeforeCompile;
+      m.customProgramCacheKey = lit ? litCapKey : capCacheKey;
+    }
     m.userData.__capInstalled = true;
     return true;
   }
@@ -5374,6 +5864,8 @@
       TAU: Math.PI * 2,
       mat: mat, mesh: mesh, group: group, lathe: lathe, tube: tube, extrude: extrude,
       roundedBox: roundedBox, chamferExtrude: chamferExtrude,
+      gear: gear, gearPair: gearPair, thread: thread, bolts: bolts,
+      bearing: bearing, flange: flange, loft: loft, weld: weld,
       instances: instances, ring: ring, flow: flow, particles: particles, canvasTexture: canvasTexture,
       part: part,
       sound: sfxApi(),
@@ -12520,6 +13012,17 @@ const RUNTIME_SPEC_TEXT = [
     '・ctx.part(id, { object: obj または [obj,...], name, desc, labelAt:[x,y,z], anchor:[x,y,z], noSection }) → 部位登録。ラベル表示・タップ説明・ツアーの focus・ハイライトの対象。labelAt はモデル座標の固定位置（回転部品に推奨）、anchor は object のローカル座標（移動部品に追従）',
     '・ctx.roundedBox(幅, 高さ, 奥行, 角の半径, material, { position, rotation, scale, parent, segments:2 }) → 角を丸めた箱。外形寸法は指定どおり。機械の筐体・台・ブロックなど角が見える箱に使う。1個約300三角形なので、小さな部品や多数の部品には従来の BoxGeometry を使う',
     '・ctx.chamferExtrude([[x,y],...], 厚み, 面取り幅, material, { holes, center, axis, position, rotation, parent }) → 上下の縁を面取りした押し出し。輪郭と厚みは指定どおり。面取り幅は厚みの5〜15%程度で、最も細い部分の幅の3分の1以下にする',
+    '■ 精密部品API（該当する部品は箱や円柱で代用せず、これらを使う。寸法はすべてモデル座標。optsは position, rotation, scale, parent, axis など）',
+    '・ctx.gear({ module, teeth, width, bore, internal, outerRadius, backlash:0.04, chamfer }, material, opts) → インボリュート歯車のMesh。厚みの中央が原点、軸はaxis（既定z）。ピッチ半径=module×teeth÷2、歯先=ピッチ半径+module。boreは穴の半径。internal:trueで内歯車（outerRadiusは外周半径）。噛み合う歯車はmoduleとpressureAngleをそろえる。歯数は外歯車6〜240、内歯車16〜240。30歯で約3000三角形。',
+    '・ctx.gearPair(teeth1, teeth2, angle1, direction, internal) → 歯が噛み合う2枚目の回転角［rad］。directionは1枚目の中心から2枚目の中心への角度。中心距離は外歯車同士で module×(teeth1+teeth2)÷2。internal:trueでは1枚目が外歯車、2枚目が内歯車、directionは内歯車の中心から外歯車の中心への角度、中心距離は module×(teeth2-teeth1)÷2。軸zの歯車では rotation.z に使い、updateで毎回求める。中心が固定された歯車列に使う。遊星歯車はキャリアの回転も含めた角度で計算する。',
+    '・ctx.thread({ radius, length, pitch, depth, segments }, material, opts) → らせんのねじ山のMesh。radiusは外径の半分。下端が原点で+軸方向へ伸びる（既定y）。山数は80以下。1山あたり約200三角形なので、目立つねじ・送りねじ・ウォームの説明用に使う。',
+    '・ctx.bolts([{ position, rotation }...], { size, length, head:"hex"|"socket"|"nut", washer:true, axis:"y"|"-y"|"x"|"-x"|"z"|"-z" }, material, opts) → ボルト・ナットのInstancedMesh。sizeは軸の直径、lengthは軸の長さ。positionは座面の位置で、頭はaxisの向きへ、軸は反対側へ伸びる。1本約140〜420三角形。配置にはctx.ringを使える。大量に並べる小さなボルトは従来の円柱のinstancesにする。',
+    '・ctx.bearing({ inner, outer, width, type:"ball"|"roller", count }, material, opts) → 転がり軸受のGroup（中心が原点、軸は既定z）。inner・outerは内径・外径の半分。userData.bearing の inner・outer・cage を別々に回せる。外輪固定なら cage の回転角は内輪の回転角×cageRatio。',
+    '・ctx.flange({ inner, outer, thickness, neck, wall, bolts:8, boltSize, boltCircle, head, washer, raised }, material, opts) → ボルト付き管フランジのGroup（軸は既定y）。inner・outer・boltCircleは半径。背面が原点、合わせ面が+軸方向、首（neckは長さ）は-軸方向へ伸び、ボルトの頭は背面側に付く。bolts:0でボルトなし。',
+    '・ctx.loft([{ at, points:[[x,y],...], scale, twist, offset:[x,y] }, ...], material, { axis:"z"|"y"|"x", steps:6, smooth:true, caps:true, position, rotation, parent }) → 断面を順につないだ曲面のMesh。atは軸方向の位置、twistは［rad］。全断面の点数と開始位置をそろえるとねじれない。翼・タービン羽根・プロペラ・胴体・ダクトに使う。',
+    '・ctx.weld([[x,y,z],...], 半径, material省略可, { closed, parent }) → 波形のある溶接ビードのMesh。部品の継ぎ目に沿わせ、半分ほど埋める。',
+    '・ctx.latheのオプションに crease:32 を付けると、32度より急な角がくっきりし、曲面はなめらかなままになる。機械加工品・フランジ・段付き軸など角のある回転体に付ける。断面は下から外壁、上、内壁の順に反時計回りでたどり、閉じる場合は最初の点を最後にも入れる。',
+    '・ctx.matのoverridesに finish を指定すると、三角形を増やさず表面に細かな凹凸を付ける。"cast"=鋳肌、"paint"=塗装肌、"brushed"=ヘアライン、"turned"=旋盤の切削目。{ type:"turned", axis:"z", scale:1, strength:1 } の形でも指定できる。axisは形状のローカル軸（既定y）で、brushedは筋の方向、turnedは回転軸。CylinderGeometryはy、ctx.latheは指定したaxisと同じ軸にする。scaleは模様の大きさ（半径0.5〜3のモデルは1、小さな部品は0.3〜0.6）、strengthは0〜3。',
     '・ctx.getPart(id) / ctx.clamp / ctx.lerp / ctx.smooth(t)',
     '・flow / particles の戻り値は .setActive(bool) で表示を切り替え可能',
     '■ 実験・計測API（任意。OMNIVOYAGER Phase 2）',
@@ -12747,6 +13250,9 @@ const QUALITY_TEXT = [
     '・形状: 実物の比率と部品構成を一般的な技術知見に基づいて再現する。箱と円柱の寄せ集めで済ませず、lathe・tube・extrude・instances を使い分け、面取り・フランジ・ボルト・リブ・溝・継ぎ目などのディテールを加える。',
     '・内部構造: 外観だけでなく内部の主要部品を省略せずに作る。断面（section）と透視（xray）で内部が理解できる配置にし、section の切断面を適切に設定する。',
     '・材質: 金属・鋳物・塗装・ゴム・樹脂・ガラス・流体・生体組織などを ctx.mat で描き分け、色と roughness で質感差を出す。',
+    '・精密部品: 歯車・ねじ・ボルト・軸受・フランジ・羽根や翼・溶接部がある対象では、ctx.gear・ctx.thread・ctx.bolts・ctx.bearing・ctx.flange・ctx.loft・ctx.weld を使う。噛み合う歯車は中心距離を計算し、回転角を ctx.gearPair で合わせる。角のある回転体は ctx.lathe に crease を付ける。',
+    '・表面の仕上げ: 目立つ金属部品には、実物の加工方法に合う finish を付ける（鋳物=cast、塗装品=paint、研磨した板=brushed、軸やフランジの加工面=turned）。ガラス・水・生体組織・発光部、色で値を読み取る面、ごく小さな部品には付けない。処理を軽くするため、同じ仕上げの材質は使い回す。',
+    '・既存モデルの修正では、精密部品や finish への置き換えは、造形・質感・品質の向上を頼まれた場合だけ行う。',
     '・陰影と光: 新規作成と作り直しでは defineModel に look: "studio" を必ず入れる。既存モデルの修正では、光・影・質感・立体感の向上を頼まれた場合だけ追加し、それ以外の修正では付け外ししない。温度・流速などを色で読み取る面が主役の教材では、色が変わって見えるため入れない。',
     '・注目部位は focus で示し、強い白色発光や点滅を重ねない。発光は光源や熱・電流などの説明に絞り、白い面や金属面の凹凸、色分布、テクスチャを保つ。look: "studio" では接触部の陰と光のにじみが自動で付く。合わせ目や段差は形状で作り、浮きやめり込みを避け、陰やにじみを独自に重ねない。',
     '・動作: 実際の動作原理に沿った連動（回転比、位相、往復運動、開閉タイミング、拍動など）を update で再現する。',
